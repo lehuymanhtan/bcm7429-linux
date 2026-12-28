@@ -1,0 +1,89 @@
+name: Build BCM7429 Mainline Kernel
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "Upstream Linux 6.12.x LTS version"
+        required: false
+        default: "6.12.123"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KERNEL_VERSION: ${{ inputs.kernel_version || '6.12.123' }}
+      GCC_VERSION: "14.2.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev make xz-utils \
+            curl kmod cpio rsync patch gzip
+
+      - name: Cache official kernel.org MIPS cross-toolchain
+        id: cache-tc
+        uses: actions/cache@v4
+        with:
+          path: build/toolchain
+          key: kernel-org-gcc-${{ env.GCC_VERSION }}-nolibc-mips-linux
+
+      - name: Download official kernel.org MIPS cross-toolchain
+        if: steps.cache-tc.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build/toolchain
+          curl -fL --retry 3 \
+            "https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/${GCC_VERSION}/x86_64-gcc-${GCC_VERSION}-nolibc-mips-linux.tar.xz" \
+            | tar -xJ -C build/toolchain --strip-components=1
+
+      - name: Cache upstream Linux tarball
+        uses: actions/cache@v4
+        with:
+          path: build/linux-${{ env.KERNEL_VERSION }}.tar.xz
+          key: linux-tarball-${{ env.KERNEL_VERSION }}
+
+      - name: Build kernel, DTB, and modules
+        env:
+          CROSS_COMPILE: mips-linux-
+        run: |
+          export PATH="$PWD/build/toolchain/mips-linux/bin:$PATH"
+          mips-linux-gcc --version
+          chmod +x scripts/build.sh
+          ./scripts/build.sh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bcm7429-linux-${{ env.KERNEL_VERSION }}
+          path: |
+            out/vmlinuz-${{ env.KERNEL_VERSION }}-bcm7429.bin
+            out/bcm7429-stb.dtb
+            out/modules-${{ env.KERNEL_VERSION }}-bcm7429.tar.gz
+            out/config-${{ env.KERNEL_VERSION }}-bcm7429
+            out/SHA256SUMS
+            out/uapi/
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            out/vmlinuz-${{ env.KERNEL_VERSION }}-bcm7429.bin
+            out/bcm7429-stb.dtb
+            out/modules-${{ env.KERNEL_VERSION }}-bcm7429.tar.gz
+            out/config-${{ env.KERNEL_VERSION }}-bcm7429
+            out/SHA256SUMS

@@ -1,0 +1,8 @@
+build/
+out/
+*.tar.xz
+*.tar.gz
+*.bin
+*.dtb
+*.deb
+.DS_Store

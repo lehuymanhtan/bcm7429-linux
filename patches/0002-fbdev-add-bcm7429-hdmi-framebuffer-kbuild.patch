@@ -1,0 +1,27 @@
+--- a/drivers/video/fbdev/Kconfig
++++ b/drivers/video/fbdev/Kconfig
+@@ -1811,6 +1811,14 @@
+ 	  called sm712fb. If you want to compile it as a module, say M
+ 	  here and read <file:Documentation/kbuild/modules.rst>.
+ 
++config FB_BCM7429
++	tristate "Broadcom BCM7429 HDMI / BVN GFD_0 framebuffer support"
++	depends on FB && OF
++	select FB_IOMEM_HELPERS
++	help
++	  Open-source framebuffer driver for Broadcom BCM7429 BVN (GFD_0,
++	  CMP_0, RDC), VEC, and HDMI_TX display hardware (1080p60 / 720p60).
++
+ source "drivers/video/fbdev/omap/Kconfig"
+ source "drivers/video/fbdev/omap2/Kconfig"
+ source "drivers/video/fbdev/mmp/Kconfig"
+--- a/drivers/video/fbdev/Makefile
++++ b/drivers/video/fbdev/Makefile
+@@ -123,6 +123,7 @@
+ obj-$(CONFIG_FB_OF)               += offb.o
+ obj-$(CONFIG_FB_SSD1307)	  += ssd1307fb.o
+ obj-$(CONFIG_FB_SIMPLE)           += simplefb.o
++obj-$(CONFIG_FB_BCM7429)          += bcm7429_fb.o
+ 
+ # the test framebuffer is last
+ obj-$(CONFIG_FB_VIRTUAL)          += vfb.o

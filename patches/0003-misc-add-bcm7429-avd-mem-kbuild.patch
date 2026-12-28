@@ -1,0 +1,26 @@
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -610,6 +610,15 @@
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called mrvl_cn10k_dpi.
+ 
++config BCM7429_AVD_MEM
++	tristate "Broadcom BCM7429 AVD0/SVD0 reserved memory & cache-sync driver"
++	depends on MIPS && OF
++	help
++	  Exposes /dev/bcm7429-avd backed by the Device Tree avd_mem reserved
++	  memory carveout with cached/uncached mmap and explicit L1/L2 MIPS
++	  cache invalidate/writeback ioctls for pure open-source AVD0 hardware
++	  H.264 decoding.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -71,4 +71,5 @@
+ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+ obj-$(CONFIG_NSM)		+= nsm.o
+ obj-$(CONFIG_MARVELL_CN10K_DPI)	+= mrvl_cn10k_dpi.o
++obj-$(CONFIG_BCM7429_AVD_MEM)	+= bcm7429_avd_mem.o
+ obj-y				+= keba/

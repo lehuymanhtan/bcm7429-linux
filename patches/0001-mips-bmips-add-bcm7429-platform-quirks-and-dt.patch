@@ -1,0 +1,173 @@
+--- a/arch/mips/bmips/Kconfig
++++ b/arch/mips/bmips/Kconfig
+@@ -3,6 +3,7 @@
+ 
+ choice
+ 	prompt "Built-in device tree"
++	default DT_BCM7429_STB
+ 	help
+ 	  Legacy bootloaders do not pass a DTB pointer to the kernel, so
+ 	  if a "wrapper" is not being used, the kernel will need to include
+@@ -58,6 +59,10 @@
+ 	bool "BCM97425SVMB"
+ 	select BUILTIN_DTB
+ 
++config DT_BCM7429_STB
++	bool "Broadcom BCM7429B0 STB"
++	select BUILTIN_DTB
++
+ config DT_BCM97435SVMB
+ 	bool "BCM97435SVMB"
+ 	select BUILTIN_DTB
+--- a/arch/mips/bmips/setup.c
++++ b/arch/mips/bmips/setup.c
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/init.h>
+ #include <linux/bitops.h>
++#include <linux/delay.h>
+ #include <linux/memblock.h>
+ #include <linux/ioport.h>
+ #include <linux/kernel.h>
+@@ -126,6 +127,98 @@
+ 	bcm63xx_fixup_cpu1();
+ }
+ 
++static void bcm7429_usb_init_one(void __iomem *base)
++{
++	u32 reg;
++
++	/* Little-endian MIPS byte/word lane swap (BABO|FNHW) + active-low IOC|IPP */
++	reg = (__raw_readl(base + 0x00) & ~0x0f) | 0x33;
++	__raw_writel(reg, base + 0x00);
++	__raw_readl(base + 0x00);
++
++	__raw_writel(__raw_readl(base + 0x10) & ~0x01, base + 0x10);
++	reg = (__raw_readl(base + 0x0c) & ~0x0f81) | 0x0400;
++	__raw_writel(reg, base + 0x0c);
++	__raw_writel(__raw_readl(base + 0x04) | 0x08000000, base + 0x04);
++}
++
++static void bcm7429_quirks(void)
++{
++	void __iomem *upg_irq0 = (void __iomem *)CKSEG1ADDR(0x10406680);
++	void __iomem *clkgen   = (void __iomem *)CKSEG1ADDR(0x10420000);
++	void __iomem *usb0     = (void __iomem *)CKSEG1ADDR(0x10480200);
++	void __iomem *usb1     = (void __iomem *)CKSEG1ADDR(0x10490200);
++	void __iomem *sata_top = (void __iomem *)CKSEG1ADDR(0x10180000);
++	void __iomem *rdc      = (void __iomem *)CKSEG1ADDR(0x10602000);
++	void __iomem *rul_nop  = (void __iomem *)CKSEG1ADDR(0x093f0800);
++	int d;
++	u32 reg;
++
++	/*
++	 * CFE leaves BVN RDC descriptors 10..13 actively DMA-reading splash
++	 * RULs at 0x05801fc0..0x058038c4 on every 60Hz VSYNC. Redirect any
++	 * active descriptors to a safe zeroed NOP inside reserved fb_mem
++	 * (0x093f0800) and disable all 32 slots before mm_init() frees RAM.
++	 */
++	for (d = 0; d < 8; d++)
++		__raw_writel(0, rul_nop + d * 4);
++	for (d = 0; d < 32; d++) {
++		u32 off = 0x200 + d * 0x10;
++
++		if (__raw_readl(rdc + off + 4) & 0x80000000U) {
++			__raw_writel(0x093f0800U, rdc + off + 0);
++			__raw_writel(0x80fb0000U, rdc + off + 4);
++			__raw_writel(0x00000001U, rdc + off + 8);
++			udelay(50);
++		}
++		__raw_writel(0x687f0000U, rdc + off + 4);
++		__raw_writel(0x00000000U, rdc + off + 0);
++	}
++
++	/* Forward UART0..2 interrupts in UPG_IRQ0 */
++	__raw_writel(__raw_readl(upg_irq0) | 0x70000, upg_irq0);
++
++	/* Ungate Network PLL & GENET0 clocks */
++	__raw_writel(__raw_readl(clkgen + 0x2d8) & ~0x1f, clkgen + 0x2d8);
++	__raw_writel(__raw_readl(clkgen + 0x514) & ~0x01, clkgen + 0x514);
++	__raw_writel(__raw_readl(clkgen + 0x2e4) | 0x1ff, clkgen + 0x2e4);
++	__raw_writel(__raw_readl(clkgen + 0x2ec) | 0x01,  clkgen + 0x2ec);
++	__raw_writel(__raw_readl(clkgen + 0x2e0) | 0x01,  clkgen + 0x2e0);
++
++	/* Ungate USB0 & USB1 clocks and configure USB bridges */
++	__raw_writel(__raw_readl(clkgen + 0x1a8) & ~0x1001, clkgen + 0x1a8);
++	__raw_writel(__raw_readl(clkgen + 0x494) & ~0x02,   clkgen + 0x494);
++	__raw_writel(__raw_readl(clkgen + 0x49c) | 0x03,    clkgen + 0x49c);
++	reg = (__raw_readl(clkgen + 0x4ac) & ~0x03) | 0x02;
++	__raw_writel(reg, clkgen + 0x4ac);
++	udelay(10);
++	__raw_writel(reg & ~0x03, clkgen + 0x4ac);
++	reg = (__raw_readl(usb0 + 0x04) | 0x10000000) & ~0x80000000;
++	__raw_writel(reg, usb0 + 0x04);
++
++	__raw_writel(__raw_readl(clkgen + 0x4b0) & ~0x02, clkgen + 0x4b0);
++	__raw_writel(__raw_readl(clkgen + 0x4b8) | 0x03,  clkgen + 0x4b8);
++	reg = (__raw_readl(clkgen + 0x4c8) & ~0x03) | 0x02;
++	__raw_writel(reg, clkgen + 0x4c8);
++	udelay(10);
++	__raw_writel(reg & ~0x03, clkgen + 0x4c8);
++	__raw_writel(__raw_readl(usb1 + 0x04) | 0x80000000,  usb1 + 0x04);
++	__raw_writel(__raw_readl(usb1 + 0x04) & ~0x80000000, usb1 + 0x04);
++
++	bcm7429_usb_init_one(usb0);
++	bcm7429_usb_init_one(usb1);
++
++	/* Ungate SATA3 clocks */
++	__raw_writel(__raw_readl(clkgen + 0x440) | 0x03, clkgen + 0x440);
++	reg = (__raw_readl(clkgen + 0x454) & ~0x03) | 0x02;
++	__raw_writel(reg, clkgen + 0x454);
++	udelay(10);
++	__raw_writel(reg & ~0x03, clkgen + 0x454);
++	__raw_writel(__raw_readl(sata_top + 0x34) & ~0x1000, sata_top + 0x34);
++	__raw_writel(__raw_readl(sata_top + 0x30) & ~0x1000, sata_top + 0x30);
++	__raw_writel(__raw_readl(sata_top + 0x2c) & ~0x0100, sata_top + 0x2c);
++}
++
+ static const struct bmips_quirk bmips_quirk_list[] = {
+ 	{ "brcm,bcm3368",		&bcm6358_quirks			},
+ 	{ "brcm,bcm3384-viper",		&bcm3384_viper_quirks		},
+@@ -136,17 +229,24 @@
+ 	{ "brcm,bcm6368",		&bcm6368_quirks			},
+ 	{ "brcm,bcm63168",		&bcm6368_quirks			},
+ 	{ "brcm,bcm63268",		&bcm6368_quirks			},
++	{ "brcm,bcm7429",		&bcm7429_quirks			},
+ 	{ },
+ };
+ 
+ static void __init bmips_init_cfe(void)
+ {
++	char cfe_buf[COMMAND_LINE_SIZE];
++
+ 	cfe_seal = fw_arg3;
+ 
+ 	if (cfe_seal != CFE_EPTSEAL)
+ 		return;
+ 
+ 	cfe_init(fw_arg0, fw_arg2);
++
++	if (cfe_getenv("BOOT_FLAGS", cfe_buf, sizeof(cfe_buf)) == 0 &&
++	    cfe_buf[0] && strcmp(cfe_buf, "single") != 0)
++		strscpy(arcs_cmdline, cfe_buf, COMMAND_LINE_SIZE);
+ }
+ 
+ void __init prom_init(void)
+--- a/arch/mips/boot/dts/brcm/Makefile
++++ b/arch/mips/boot/dts/brcm/Makefile
+@@ -10,6 +10,7 @@
+ dtb-$(CONFIG_DT_BCM97362SVMB)		+= bcm97362svmb.dtb
+ dtb-$(CONFIG_DT_BCM97420C)		+= bcm97420c.dtb
+ dtb-$(CONFIG_DT_BCM97425SVMB)		+= bcm97425svmb.dtb
++dtb-$(CONFIG_DT_BCM7429_STB)		+= bcm7429-stb.dtb
+ dtb-$(CONFIG_DT_BCM97435SVMB)		+= bcm97435svmb.dtb
+ dtb-$(CONFIG_DT_COMTREND_VR3032U)	+= bcm63268-comtrend-vr-3032u.dtb
+ dtb-$(CONFIG_DT_NETGEAR_CVG834G)	+= bcm3368-netgear-cvg834g.dtb
+@@ -32,6 +33,7 @@
+ 	bcm97362svmb.dtb \
+ 	bcm97420c.dtb \
+ 	bcm97425svmb.dtb \
++	bcm7429-stb.dtb \
+ 	bcm97435svmb.dtb
+ 
+ obj-$(CONFIG_BUILTIN_DTB)	+= $(addsuffix .o, $(dtb-y))

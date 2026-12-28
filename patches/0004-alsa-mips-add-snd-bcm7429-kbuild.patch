@@ -1,0 +1,25 @@
+--- a/sound/mips/Kconfig
++++ b/sound/mips/Kconfig
+@@ -31,5 +31,15 @@
+ 	help
+ 	  Sound support for the N64.
+ 
++config SND_BCM7429
++	tristate "Broadcom BCM7429 AUD_FMM HDMI & HiFiDAC Audio"
++	depends on BMIPS_GENERIC || COMPILE_TEST
++	select SND_PCM
++	default y
++	help
++	  Open-source ALSA PCM playback support for Broadcom BCM7429B0 STB
++	  hardware driving HDMI MAI and Analog RCA HiFiDAC via AUD_FMM
++	  hardware DMA and sample rate converters.
++
+ endif	# SND_MIPS
+ 
+--- a/sound/mips/Makefile
++++ b/sound/mips/Makefile
+@@ -10,3 +10,4 @@
+ obj-$(CONFIG_SND_SGI_O2) += snd-sgi-o2.o
+ obj-$(CONFIG_SND_SGI_HAL2) += snd-sgi-hal2.o
+ obj-$(CONFIG_SND_N64) += snd-n64.o
++obj-$(CONFIG_SND_BCM7429) += snd-bcm7429.o

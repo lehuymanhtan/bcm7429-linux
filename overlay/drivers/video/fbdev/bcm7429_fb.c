@@ -1,0 +1,1393 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Broadcom BCM7429 BVN (GFD_0 + CMP_0 + RDC) / VEC / HDMI_TX Framebuffer Driver
+ * for Broadcom BCM7429B0 STB (CK/CH2 HDMI PHY lane swap).
+ *
+ * Features:
+ *   - Explicit MIPS32 BMIPS5000 Write-Combining (CCA = 7,
+ *     _CACHE_UNCACHED_ACCELERATED) for both kernel screen_base (bypassing the
+ *     low-512MB CKSEG1 shortcut in arch/mips/mm/ioremap.c and the unset
+ *     cpu_data[].writecombine in cpu_probe_broadcom()) and userspace /dev/fb0
+ *     mmap() (bypassing pgprot_framebuffer() -> pgprot_noncached()).
+ *   - Native GFD_0 packed YUYV / UYVY (YCbCr 4:2:2, 16 bpp) and hardware
+ *     USCL/VSCL upscaling/downscaling with tear-free ping-pong RDC RUL swap
+ *     and zero HDMI resync.
+ *   - Always-opaque CMP_0_G0_BLEND_CTRL (0x0002ff54: window=G0, const=0xff,
+ *     back=eInvConstantAlpha, front=eConstantAlpha) so XRGB8888 (alpha=0x00)
+ *     and YUYV/UYVY render 100% opaque.
+ */
+
+#include <linux/delay.h>
+#include <linux/errno.h>
+#include <linux/fb.h>
+#include <linux/io.h>
+#include <linux/kernel.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/platform_device.h>
+#include <linux/spinlock.h>
+#include <linux/uaccess.h>
+
+#ifdef CONFIG_MIPS
+#include <asm/pgtable-bits.h>
+#endif
+
+#include "bcm7429_fb_uapi.h"
+#include "bcm7429_modes.h"
+
+#define BCM7429_RBUS_BASE		0x10400000U
+#define BCM7429_RBUS_SIZE		0x00300000U
+#define BCM7429_RDC_OFF			(0x10602000U - BCM7429_RBUS_BASE)
+
+#define BCM7429_RUL_RSVD_SIZE		0x00010000U /* Top 64 KB of fb_mem */
+#define BCM7429_RUL_SLOT_BYTES		0x00001000U /* 4 KB per ping-pong RUL slot */
+#define BCM7429_RUL_NOP_OFF		0x00002000U /* Disarm landing zone */
+
+/* CMP_0_G0_BLEND_CTRL: [19:16]=2 (G0), [15:8]=0xff, [7:4]=5 (InvConstA), [3:0]=4 (ConstA) */
+#define BCM7429_CMP_BLEND_OPAQUE	0x0002ff54U
+
+/* GFD_0_HW_CONFIGURATION (0x10641004) bits (verified in BVDC_P_GfxFeeder_Create) */
+#define BCM7429_GFD_HW_CFG_VSCL		BIT(0)
+#define BCM7429_GFD_HW_CFG_LINEBUF_MASK	0x00007ff8U
+#define BCM7429_GFD_HW_CFG_LINEBUF_SHFT	3
+
+#define PSEUDO_PALETTE_SIZE		16
+
+enum bcm7429_map_mode {
+	BCM7429_MAP_UC = 0,	/* MIPS CCA = 2 (_CACHE_UNCACHED) */
+	BCM7429_MAP_WC = 1,	/* MIPS CCA = 7 (_CACHE_UNCACHED_ACCELERATED) */
+};
+
+static char *mode_option = "1080p";
+module_param_named(mode, mode_option, charp, 0444);
+MODULE_PARM_DESC(mode, "Initial HDMI video mode: '1080p' (default) or '720p'");
+
+static char *map_mode_opt = "wc";
+module_param_named(map_mode, map_mode_opt, charp, 0444);
+MODULE_PARM_DESC(map_mode, "VRAM mapping mode: 'wc' (CCA=7, default) or 'uc' (CCA=2 fallback)");
+
+struct bcm7429_fb_par {
+	void __iomem *mmio;
+	u32 __iomem *rul;
+	phys_addr_t fb_phys;
+	resource_size_t fb_total_size;
+	resource_size_t vram_size;
+	phys_addr_t rul_phys;
+
+	struct mutex mode_lock;		/* Serializes modeset/ioctl/open/release */
+	spinlock_t rul_lock;		/* Guards active_rul_slot & src_start_rul_idx */
+	int active_rul_slot;		/* 0 or 1 */
+	int src_start_rul_idx;		/* Index into active slot (dwords) */
+
+	bool is_1080p;
+	int map_mode;			/* BCM7429_MAP_WC or BCM7429_MAP_UC */
+	u32 max_linebuf_w;		/* Read from GFD_0_HW_CONFIGURATION (1280) */
+	bool has_vscl;
+
+	bool video_active;
+	bool mfd0_active;
+	int fb_openers;			/* Userspace open count (user != 0) */
+	struct bcm7429_fb_video_cfg active_cfg;
+	struct bcm7429_fb_mfd0_cfg active_mfd0;
+	u32 pseudo_palette[PSEUDO_PALETTE_SIZE];
+};
+
+static inline u32 bcm_r32(struct bcm7429_fb_par *par, u32 pa)
+{
+	return __raw_readl(par->mmio + (pa - BCM7429_RBUS_BASE));
+}
+
+static inline void bcm_w32(struct bcm7429_fb_par *par, u32 pa, u32 val)
+{
+	__raw_writel(val, par->mmio + (pa - BCM7429_RBUS_BASE));
+}
+
+static inline void bcm_rmw32(struct bcm7429_fb_par *par, u32 pa, u32 mask_and, u32 mask_or)
+{
+	bcm_w32(par, pa, (bcm_r32(par, pa) & mask_and) | mask_or);
+}
+
+#define RUL_EMIT(rul, idx, reg, val) do {			\
+	__raw_writel(0x01000000U, &(rul)[(idx)++]);		\
+	__raw_writel((reg),       &(rul)[(idx)++]);		\
+	__raw_writel((val),       &(rul)[(idx)++]);		\
+} while (0)
+
+static inline u32 __iomem *bcm7429_rul_slot_ptr(struct bcm7429_fb_par *par, int slot)
+{
+	return par->rul + (slot * (BCM7429_RUL_SLOT_BYTES / 4));
+}
+
+static inline phys_addr_t bcm7429_rul_slot_pa(struct bcm7429_fb_par *par, int slot)
+{
+	return par->rul_phys + (slot * BCM7429_RUL_SLOT_BYTES);
+}
+
+static inline unsigned long bcm7429_cache_attr(int mode)
+{
+#ifdef CONFIG_MIPS
+	if (mode == BCM7429_MAP_WC)
+		return _CACHE_UNCACHED_ACCELERATED; /* CCA = 7 */
+	return _CACHE_UNCACHED;                     /* CCA = 2 */
+#else
+	return 0;
+#endif
+}
+
+static inline pgprot_t bcm7429_pgprot_for_mode(pgprot_t prot, int mode)
+{
+#ifdef CONFIG_MIPS
+	unsigned long val = pgprot_val(prot) & ~_CACHE_MASK;
+
+	val |= bcm7429_cache_attr(mode);
+	return __pgprot(val);
+#else
+	return (mode == BCM7429_MAP_WC) ? pgprot_writecombine(prot) :
+					  pgprot_noncached(prot);
+#endif
+}
+
+/*
+ * GFD_0 CSC matrices (0x10641100..0x10641138, 15 u16 regs, Q13 coeff / offset*32):
+ * RGB->YCbCr BT.709 and YCbCr identity passthrough.
+ */
+static const u32 bcm7429_csc_rgb_to_ycbcr709[15] = {
+	0x000005dbU, 0x000013a6U, 0x000001fcU, 0x00000200U, 0x00000000U,
+	0x0000fcc5U, 0x0000f52fU, 0x00000e0cU, 0x00001000U, 0x00000000U,
+	0x00000e0cU, 0x0000f33bU, 0x0000feb8U, 0x00001000U, 0x00000000U,
+};
+
+static const u32 bcm7429_csc_ycbcr_identity[15] = {
+	0x00002000U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+	0x00000000U, 0x00002000U, 0x00000000U, 0x00000000U, 0x00000000U,
+	0x00000000U, 0x00000000U, 0x00002000U, 0x00000000U, 0x00000000U,
+};
+
+/* Exact BT.601 limited -> BT.709 limited YCbCr (black/gray/white preserved) */
+static const u32 bcm7429_csc_ycbcr_601_to_709[15] = {
+	0x00002000U, 0x0000fc4dU, 0x0000f959U, 0x0000052dU, 0x00000000U,
+	0x00000000U, 0x00002099U, 0x000003abU, 0x0000fddeU, 0x00000000U,
+	0x00000000U, 0x00000267U, 0x000020cfU, 0x0000fe65U, 0x00000000U,
+};
+
+/*
+ * USCL 4-word polyphase FIR filter coeffs (0x106410f0..0x106410fc, all rows sum to 4096).
+ */
+static void bcm7429_pick_uscl_coeffs(u32 src_w, u32 dst_w, bool is_yuv422,
+				     bool sharp, u32 out[4])
+{
+	static const u32 c_1to1[4]     = { 0x00000000U, 0x10000000U, 0x00000000U, 0x00000000U };
+	static const u32 c_bilinear[4] = { 0x00000000U, 0x10000000U, 0x00000000U, 0x08000000U };
+	static const u32 c_up_2x[4]    = { 0x3f6002a0U, 0x0c000000U, 0x3ff03f50U, 0x08c00000U };
+	static const u32 c_up_1x[4]    = { 0x00000000U, 0x10000000U, 0x00403e50U, 0x09700000U };
+	static const u32 c_dn_mild[4]  = { 0x3fc003d0U, 0x08e00000U, 0x3fc000e0U, 0x07600000U };
+	static const u32 c_dn_hi[4]    = { 0x01d003d0U, 0x04c00000U, 0x00e002c0U, 0x04600000U };
+	const u32 *sel;
+
+	if (dst_w == src_w)
+		sel = is_yuv422 ? c_bilinear : c_1to1;
+	else if (!sharp)
+		sel = c_bilinear;
+	else if (dst_w >= src_w * 2U)
+		sel = c_up_2x;
+	else if (dst_w > src_w)
+		sel = c_up_1x;
+	else if (dst_w * 4U >= src_w * 3U)
+		sel = c_dn_mild;
+	else
+		sel = c_dn_hi;
+
+	memcpy(out, sel, 4 * sizeof(u32));
+}
+
+/*
+ * VSCL 2-word polyphase FIR filter coeffs (0x10641210..0x10641214, all rows sum to 4096).
+ */
+static void bcm7429_pick_vscl_coeffs(u32 src_h, u32 dst_h, bool sharp, u32 out[2])
+{
+	static const u32 c_1to1[2]     = { 0x10000000U, 0x00000000U };
+	static const u32 c_bilinear[2] = { 0x10000000U, 0x08000000U };
+	static const u32 c_up_2x[2]    = { 0x0e6000d0U, 0x08403fc0U };
+	static const u32 c_up_1x[2]    = { 0x09200370U, 0x07700090U };
+	static const u32 c_dn_mild[2]  = { 0x05800540U, 0x042003e0U };
+	static const u32 c_dn_hi[2]    = { 0x05600550U, 0x041003f0U };
+	const u32 *sel;
+
+	if (dst_h == src_h)
+		sel = c_1to1;
+	else if (!sharp)
+		sel = c_bilinear;
+	else if (dst_h >= src_h * 2U)
+		sel = c_up_2x;
+	else if (dst_h > src_h)
+		sel = c_up_1x;
+	else if (dst_h * 4U >= src_h * 3U)
+		sel = c_dn_mild;
+	else
+		sel = c_dn_hi;
+
+	memcpy(out, sel, 2 * sizeof(u32));
+}
+
+static bool bcm7429_pixfmt_is_yuv422(u32 pixfmt)
+{
+	return pixfmt == BCM7429_PIXFMT_YUYV || pixfmt == BCM7429_PIXFMT_UYVY;
+}
+
+static u32 bcm7429_pixfmt_bpp(u32 pixfmt)
+{
+	return bcm7429_pixfmt_is_yuv422(pixfmt) ? 2U : 4U;
+}
+
+static int bcm7429_validate_video_cfg(struct bcm7429_fb_par *par,
+				      struct bcm7429_fb_video_cfg *cfg)
+{
+	u32 canvas_w = par->is_1080p ? 1920U : 1280U;
+	u32 canvas_h = par->is_1080p ? 1080U : 720U;
+	bool is_yuv;
+	u32 bpp, min_pitch, pitch, buf_size, max_bufs;
+
+	if (cfg->pixfmt > BCM7429_PIXFMT_UYVY)
+		return -EINVAL;
+	if (cfg->csc > BCM7429_CSC_BT601)
+		return -EINVAL;
+
+	is_yuv = bcm7429_pixfmt_is_yuv422(cfg->pixfmt);
+	bpp = bcm7429_pixfmt_bpp(cfg->pixfmt);
+
+	if (cfg->dst_w == 0)
+		cfg->dst_w = canvas_w;
+	if (cfg->dst_h == 0)
+		cfg->dst_h = canvas_h;
+
+	if (cfg->src_w < 16 || cfg->src_h < 16 ||
+	    cfg->dst_w < 16 || cfg->dst_h < 16)
+		return -EINVAL;
+	if (is_yuv && (cfg->src_w & 1U))
+		return -EINVAL;
+
+	if (cfg->dst_x >= canvas_w || cfg->dst_y >= canvas_h ||
+	    cfg->dst_w > canvas_w - cfg->dst_x ||
+	    cfg->dst_h > canvas_h - cfg->dst_y)
+		return -EINVAL;
+
+	/* Hardware scaler ratio limits (H: 1/8x..8x, V: 1/12x..8x) */
+	if (cfg->dst_w > cfg->src_w * 8U || cfg->src_w > cfg->dst_w * 8U)
+		return -EINVAL;
+	if (cfg->dst_h > cfg->src_h * 8U || cfg->src_h > cfg->dst_h * 12U)
+		return -EINVAL;
+
+	/* Internal HW line buffer limit when VSCL is enabled (1280 px on BCM7429) */
+	if (cfg->src_h != cfg->dst_h) {
+		if (!par->has_vscl)
+			return -EOPNOTSUPP;
+		if (cfg->src_w > par->max_linebuf_w)
+			return -EINVAL;
+	}
+
+	min_pitch = cfg->src_w * bpp;
+	if (cfg->src_pitch == 0) {
+		pitch = ALIGN(min_pitch, 16);
+	} else {
+		if (cfg->src_pitch < min_pitch)
+			return -EINVAL;
+		if (is_yuv && (cfg->src_pitch & 1U))
+			return -EINVAL;
+		pitch = cfg->src_pitch;
+	}
+
+	if (pitch > U32_MAX / cfg->src_h)
+		return -EINVAL;
+	buf_size = pitch * cfg->src_h;
+	max_bufs = (u32)(par->vram_size / buf_size);
+	if (max_bufs == 0)
+		return -ENOMEM;
+
+	cfg->out_canvas_w = canvas_w;
+	cfg->out_canvas_h = canvas_h;
+	cfg->out_pitch = pitch;
+	cfg->out_buf_size = buf_size;
+	if (cfg->num_buffers == 0)
+		cfg->out_num_buffers = min_t(u32, 3U, max_bufs);
+	else
+		cfg->out_num_buffers = clamp_t(u32, cfg->num_buffers, 1U, max_bufs);
+
+	return 0;
+}
+
+static void bcm7429_default_console_cfg(struct bcm7429_fb_par *par,
+					struct bcm7429_fb_video_cfg *cfg)
+{
+	u32 w = par->is_1080p ? 1920U : 1280U;
+	u32 h = par->is_1080p ? 1080U : 720U;
+	u32 pitch = w * 4U;
+
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->src_w = w;
+	cfg->src_h = h;
+	cfg->src_pitch = pitch;
+	cfg->dst_w = w;
+	cfg->dst_h = h;
+	cfg->pixfmt = BCM7429_PIXFMT_XRGB8888;
+	cfg->csc = BCM7429_CSC_BT709;
+	cfg->out_canvas_w = w;
+	cfg->out_canvas_h = h;
+	cfg->out_pitch = pitch;
+	cfg->out_buf_size = pitch * h;
+	cfg->out_num_buffers = min_t(u32, 2U, (u32)(par->vram_size / cfg->out_buf_size));
+}
+
+/*
+ * Build the complete CMP_0 + GFD_0 repeating 60Hz VSYNC RUL into the inactive
+ * ping-pong slot and switch RDC DESC[10..11] atomically to it (zero HDMI resync).
+ */
+static void bcm7429_commit_plane_rul(struct bcm7429_fb_par *par,
+				     const struct bcm7429_fb_video_cfg *cfg,
+				     u32 scanout_pa)
+{
+	void __iomem *rdc = par->mmio + BCM7429_RDC_OFF;
+	u32 canvas_w = cfg->out_canvas_w;
+	u32 canvas_h = cfg->out_canvas_h;
+	u32 canvas_wh = (canvas_w << 16) | canvas_h;
+	u32 dst_wh = (cfg->dst_w << 16) | cfg->dst_h;
+	u32 dst_xy = (cfg->dst_x << 16) | cfg->dst_y;
+	bool is_yuv = bcm7429_pixfmt_is_yuv422(cfg->pixfmt);
+	bool hscl_en = (cfg->src_w != cfg->dst_w) || is_yuv;
+	bool vscl_en = (cfg->src_h != cfg->dst_h);
+	bool sharp = !!(cfg->flags & BCM7429_FB_FLAG_SCL_SHARP);
+	u32 h_step, v_step, fmt_def1, fmt_def2, gfd_ctrl, vscl_cfg, vscl_start, vscl_ctrl;
+	u32 uscl_c[4], vscl_c[2];
+	const u32 *csc;
+	u32 __iomem *rul;
+	phys_addr_t rul_pa;
+	int new_slot, k, i, start_idx;
+	unsigned long flags;
+	u32 cnt_m1;
+
+	/* Fixed-point Q17 scaler step: (src << 17) / dst */
+	h_step = (u32)div_u64((u64)cfg->src_w << 17, cfg->dst_w);
+	if (h_step > 0x001fffffU)
+		h_step = 0x001fffffU;
+
+	v_step = (u32)div_u64((u64)cfg->src_h << 17, cfg->dst_h);
+	if (v_step > 0x001fffffU)
+		v_step = 0x001fffffU;
+
+	/* Exact FORMAT_DEF_1 / FORMAT_DEF_2 simulated from BVDC_P_GfxFeeder_BuildRul_isr */
+	switch (cfg->pixfmt) {
+	case BCM7429_PIXFMT_YUYV: /* BPXL_eCr8_Y18_Cb8_Y08 (0x0a278888): [Y0,Cb,Y1,Cr] */
+		fmt_def1 = 0x00048888U;
+		fmt_def2 = 0x00100818U;
+		break;
+	case BCM7429_PIXFMT_UYVY: /* BPXL_eY18_Cr8_Y08_Cb8 (0x0a728888): [Cb,Y0,Cr,Y1] */
+		fmt_def1 = 0x00048888U;
+		fmt_def2 = 0x08180010U;
+		break;
+	case BCM7429_PIXFMT_ARGB8888:
+	case BCM7429_PIXFMT_XRGB8888:
+	default: /* BPXL_eA8_R8_G8_B8 (0x07e48888): [B,G,R,A/X] */
+		fmt_def1 = 0x00008888U;
+		fmt_def2 = 0x18100800U;
+		break;
+	}
+
+	if (!is_yuv) {
+		csc = bcm7429_csc_rgb_to_ycbcr709;
+	} else if (cfg->csc == BCM7429_CSC_BT601 ||
+		   (cfg->csc == BCM7429_CSC_AUTO && cfg->src_h < 720U)) {
+		csc = bcm7429_csc_ycbcr_601_to_709;
+	} else {
+		csc = bcm7429_csc_ycbcr_identity;
+	}
+
+	bcm7429_pick_uscl_coeffs(cfg->src_w, cfg->dst_w, is_yuv, sharp, uscl_c);
+	bcm7429_pick_vscl_coeffs(cfg->src_h, cfg->dst_h, sharp, vscl_c);
+
+	/* GFD_0_CTRL (0x3f7060..0x3f70d8): bit4=CSC_EN(1), bit2=HSCL_EN */
+	gfd_ctrl = 0x00000010U | (hscl_en ? 0x00000004U : 0U);
+
+	/* GFD_0_VSCL_CFG (0x3f64ac..0x3f64dc): bit[2:1]=VSCL_EN, bit3=(h_step<1.0) */
+	vscl_cfg = 0x00000031U;
+	if (vscl_en)
+		vscl_cfg |= 0x00000006U;
+	if (h_step < 0x00020000U)
+		vscl_cfg |= 0x00000008U;
+	vscl_start = (vscl_en && v_step <= 0x00020000U) ? 0x00000001U : 0x00000000U;
+	vscl_ctrl = (hscl_en && h_step <= 0x00030000U) ? 0x00000007U : 0x00000000U;
+
+	new_slot = par->active_rul_slot ^ 1;
+	rul = bcm7429_rul_slot_ptr(par, new_slot);
+	rul_pa = bcm7429_rul_slot_pa(par, new_slot);
+
+	k = 0;
+	/* Ensure MFD_0 / CMP_0 V0 bypass path is disabled when scanning out G0 */
+	RUL_EMIT(rul, k, 0x10600030U, 0x00000000U); /* MFD_0_PIC_FEED_CMD = 0 */
+	RUL_EMIT(rul, k, 0x10622040U, 0x0000000fU); /* VNET_F_LOOPBACK_0_SRC = disabled */
+	RUL_EMIT(rul, k, 0x10622228U, 0x0000000fU); /* VNET_B_CMP_0_V0_SRC = disabled */
+	RUL_EMIT(rul, k, 0x106420c4U, 0x00000000U); /* CMP_0_V0_SURFACE_CTRL = disabled */
+
+	RUL_EMIT(rul, k, 0x10643018U, 0x00000008U);
+	RUL_EMIT(rul, k, 0x1064200cU, canvas_wh);
+	RUL_EMIT(rul, k, 0x10642010U, 0x00108080U); /* YCbCr black background */
+	RUL_EMIT(rul, k, 0x10642014U, BCM7429_CMP_BLEND_OPAQUE);
+	RUL_EMIT(rul, k, 0x10642018U, 0x000f0000U);
+	RUL_EMIT(rul, k, 0x1064201cU, 0x000f0000U);
+	RUL_EMIT(rul, k, 0x10642028U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x1064205cU, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10642080U, dst_wh);
+	RUL_EMIT(rul, k, 0x10642084U, dst_xy);
+	RUL_EMIT(rul, k, 0x10642088U, dst_wh);
+	RUL_EMIT(rul, k, 0x1064208cU, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10642090U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10642094U, 0x00000001U);
+
+	RUL_EMIT(rul, k, 0x10641004U, 0x00002807U);
+	RUL_EMIT(rul, k, 0x1064100cU, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10641014U, fmt_def1);
+	RUL_EMIT(rul, k, 0x10641018U, fmt_def2);
+	RUL_EMIT(rul, k, 0x1064101cU, h_step << 3);
+	RUL_EMIT(rul, k, 0x10641020U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10641024U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10641028U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10641030U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10641034U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10641038U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x1064103cU, 0x0000ff00U);
+	RUL_EMIT(rul, k, 0x10641040U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10641044U, cfg->src_w);
+
+	start_idx = k + 2;
+	RUL_EMIT(rul, k, 0x10641048U, scanout_pa);
+
+	RUL_EMIT(rul, k, 0x1064104cU, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10641050U, cfg->out_pitch);
+	RUL_EMIT(rul, k, 0x10641054U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10641058U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x1064105cU, dst_wh);
+
+	RUL_EMIT(rul, k, 0x106410f0U, uscl_c[0]);
+	RUL_EMIT(rul, k, 0x106410f4U, uscl_c[1]);
+	RUL_EMIT(rul, k, 0x106410f8U, uscl_c[2]);
+	RUL_EMIT(rul, k, 0x106410fcU, uscl_c[3]);
+
+	for (i = 0; i < 15; i++)
+		RUL_EMIT(rul, k, 0x10641100U + i * 4U, csc[i]);
+
+	RUL_EMIT(rul, k, 0x10641200U, vscl_cfg);
+	RUL_EMIT(rul, k, 0x10641204U, vscl_en ? cfg->src_h : cfg->dst_h);
+	RUL_EMIT(rul, k, 0x10641208U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x1064120cU, v_step << 3);
+	RUL_EMIT(rul, k, 0x10641210U, vscl_c[0]);
+	RUL_EMIT(rul, k, 0x10641214U, vscl_c[1]);
+	RUL_EMIT(rul, k, 0x10641218U, vscl_start);
+	RUL_EMIT(rul, k, 0x1064121cU, vscl_ctrl);
+
+	RUL_EMIT(rul, k, 0x10641010U, gfd_ctrl);
+	RUL_EMIT(rul, k, 0x10641008U, 0x00000001U);
+	RUL_EMIT(rul, k, 0x10642008U, 0x00000001U);
+	while (k & 7)
+		__raw_writel(0x00000000U, &rul[k++]);
+	wmb();
+
+	cnt_m1 = (u32)(k - 1);
+	spin_lock_irqsave(&par->rul_lock, flags);
+	__raw_writel((u32)rul_pa,          rdc + 0x2a0);
+	__raw_writel(0x8e080000U | cnt_m1, rdc + 0x2a4);
+	__raw_writel(0x00000001U,          rdc + 0x2a8);
+
+	__raw_writel((u32)rul_pa,          rdc + 0x2b0);
+	__raw_writel(0x8e090000U | cnt_m1, rdc + 0x2b4);
+	__raw_writel(0x00000001U,          rdc + 0x2b8);
+	wmb();
+
+	par->active_rul_slot = new_slot;
+	par->src_start_rul_idx = start_idx;
+	par->active_cfg = *cfg;
+	spin_unlock_irqrestore(&par->rul_lock, flags);
+}
+
+static int bcm7429_validate_mfd0_cfg(struct bcm7429_fb_par *par,
+				     struct bcm7429_fb_mfd0_cfg *cfg)
+{
+	u32 canvas_w = par->is_1080p ? 1920U : 1280U;
+	u32 canvas_h = par->is_1080p ? 1080U : 720U;
+
+	if (cfg->src_w < 16 || cfg->src_h < 16)
+		return -EINVAL;
+	if (cfg->dst_x >= canvas_w || cfg->dst_y >= canvas_h ||
+	    cfg->src_w > canvas_w - cfg->dst_x ||
+	    cfg->src_h > canvas_h - cfg->dst_y)
+		return -EINVAL;
+	if (!cfg->luma_pa || !cfg->chroma_pa)
+		return -EINVAL;
+	if (cfg->luma_stripe_h < 16 || (cfg->luma_stripe_h & 15U) ||
+	    cfg->chroma_stripe_h < 16 || (cfg->chroma_stripe_h & 15U))
+		return -EINVAL;
+	if (cfg->stripe_width_enum > 2U)
+		return -EINVAL;
+
+	cfg->out_canvas_w = canvas_w;
+	cfg->out_canvas_h = canvas_h;
+	return 0;
+}
+
+/*
+ * Build an atomic ping-pong VSYNC RUL routing AVD0 striped NV12 directly
+ * through MFD_0 -> VNET_F_LOOPBACK_0 -> VNET_B_CMP_0_V0 -> CMP_0 V0.
+ */
+static void bcm7429_commit_mfd0_rul(struct bcm7429_fb_par *par,
+				    const struct bcm7429_fb_mfd0_cfg *cfg)
+{
+	void __iomem *rdc = par->mmio + BCM7429_RDC_OFF;
+	u32 canvas_w = cfg->out_canvas_w;
+	u32 canvas_h = cfg->out_canvas_h;
+	u32 canvas_wh = (canvas_w << 16) | canvas_h;
+	u32 v0_wh = ((cfg->src_w & 0x7ffU) << 16) | (cfg->src_h & 0xfffU);
+	u32 v0_xy = ((cfg->dst_x & 0x7ffU) << 16) | (cfg->dst_y & 0xfffU);
+	u32 stripe_w = 64U << cfg->stripe_width_enum;
+	u32 feeder_cntl = ((cfg->stripe_width_enum & 7U) << 11) |
+			  ((cfg->src_w * cfg->src_h >= 1280U * 720U) ? 0x80U : 0U);
+	u32 __iomem *rul;
+	phys_addr_t rul_pa;
+	int new_slot, k;
+	unsigned long flags;
+	u32 cnt_m1;
+
+	new_slot = par->active_rul_slot ^ 1;
+	rul = bcm7429_rul_slot_ptr(par, new_slot);
+	rul_pa = bcm7429_rul_slot_pa(par, new_slot);
+
+	k = 0;
+	/* Route MFD_0 -> VNET_F_LOOPBACK_0 -> VNET_B_CMP_0_V0 */
+	RUL_EMIT(rul, k, 0x10622040U, 0x00000000U); /* VNET_F_LOOPBACK_0_SRC = MFD_0 */
+	RUL_EMIT(rul, k, 0x10622228U, 0x00000005U); /* VNET_B_CMP_0_V0_SRC = LOOPBACK_0 */
+
+	/* MFD_0 progressive 8-bit 4:2:0 Broadcom striped NV12 feeder */
+	RUL_EMIT(rul, k, 0x10600004U, feeder_cntl);
+	RUL_EMIT(rul, k, 0x10600008U, 0x00108080U); /* FIXED_COLOUR (YCbCr black) */
+	RUL_EMIT(rul, k, 0x1060000cU, 0x00000002U); /* LAC_CNTL: 4:2:0 progressive */
+	RUL_EMIT(rul, k, 0x10600010U, (stripe_w << 16) | stripe_w);
+	RUL_EMIT(rul, k, 0x10600014U, cfg->src_w & 0x1fffU);
+	RUL_EMIT(rul, k, 0x10600018U, cfg->src_h & 0x1fffU);
+	RUL_EMIT(rul, k, 0x1060001cU, cfg->luma_pa);
+	RUL_EMIT(rul, k, 0x10600024U, 0x00000000U); /* DATA_MODE: 8-bit */
+	RUL_EMIT(rul, k, 0x1060002cU, 0x00000093U); /* BYTE_ORDER: AVD0 striped */
+	RUL_EMIT(rul, k, 0x10600034U, cfg->chroma_pa);
+	RUL_EMIT(rul, k, 0x10600038U, 0x00000000U); /* CHROMA_SAMPLING_CNTL: 4:2:0 */
+	RUL_EMIT(rul, k, 0x1060003cU, (cfg->luma_stripe_h >> 4) & 0x3ffU);
+	RUL_EMIT(rul, k, 0x10600040U, (cfg->chroma_stripe_h >> 4) & 0x3ffU);
+	RUL_EMIT(rul, k, 0x10600054U, 0x00000108U); /* BIT_DEPTH: 8-bit */
+	RUL_EMIT(rul, k, 0x10600084U, 0x00000000U); /* PIC_OFFSET */
+	RUL_EMIT(rul, k, 0x10600098U, 0x00000000U); /* CHROMA_REPOS_DERING_EN */
+	RUL_EMIT(rul, k, 0x10600030U, 0x00000001U); /* PIC_FEED_CMD: START_FEED */
+
+	/* CMP_0: display V0 opaque on BLEND_0, hide G0 cleanly */
+	RUL_EMIT(rul, k, 0x10643018U, 0x00000008U);
+	RUL_EMIT(rul, k, 0x1064200cU, canvas_wh);
+	RUL_EMIT(rul, k, 0x10642010U, 0x00108080U);
+	RUL_EMIT(rul, k, 0x10642014U, 0x0000ff54U); /* BLEND_0 = V0 opaque */
+	RUL_EMIT(rul, k, 0x10642018U, 0x000f0000U); /* BLEND_1 = bypass */
+	RUL_EMIT(rul, k, 0x1064201cU, 0x000f0000U); /* BLEND_2 = bypass */
+	RUL_EMIT(rul, k, 0x10642028U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x1064205cU, 0x00000000U);
+	RUL_EMIT(rul, k, 0x10642094U, 0x00000000U); /* G0 disabled */
+	RUL_EMIT(rul, k, 0x106420b0U, v0_wh);       /* V0_SURFACE_SIZE */
+	RUL_EMIT(rul, k, 0x106420b4U, 0x00000000U); /* V0_SURFACE_OFFSET */
+	RUL_EMIT(rul, k, 0x106420b8U, v0_wh);       /* V0_DISPLAY_SIZE */
+	RUL_EMIT(rul, k, 0x106420bcU, v0_xy);       /* V0_CANVAS_OFFSET */
+	RUL_EMIT(rul, k, 0x106420c0U, 0x00000000U); /* V0_SURFACE_OFFSET_R */
+	RUL_EMIT(rul, k, 0x106420c4U, 0x0000ff47U); /* V0_SURFACE_CTRL: enabled opaque */
+	RUL_EMIT(rul, k, 0x10642008U, 0x00000001U); /* CMP_0_CANVAS_CTRL: latch */
+	while (k & 7)
+		__raw_writel(0x00000000U, &rul[k++]);
+	wmb();
+
+	cnt_m1 = (u32)(k - 1);
+	spin_lock_irqsave(&par->rul_lock, flags);
+	__raw_writel((u32)rul_pa,          rdc + 0x2a0);
+	__raw_writel(0x8e080000U | cnt_m1, rdc + 0x2a4);
+	__raw_writel(0x00000001U,          rdc + 0x2a8);
+
+	__raw_writel((u32)rul_pa,          rdc + 0x2b0);
+	__raw_writel(0x8e090000U | cnt_m1, rdc + 0x2b4);
+	__raw_writel(0x00000001U,          rdc + 0x2b8);
+	wmb();
+
+	par->active_rul_slot = new_slot;
+	par->active_mfd0 = *cfg;
+	spin_unlock_irqrestore(&par->rul_lock, flags);
+}
+
+static void bcm7429_apply_cpu_tbl(struct bcm7429_fb_par *par,
+				  const void *tbl_ptr, size_t count,
+				  bool pre_hdmi_only, bool hdmi_and_after)
+{
+	const struct { u32 reg, val; } *tbl = tbl_ptr;
+	bool seen_hdmi = false;
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		u32 r = tbl[i].reg;
+		u32 v = tbl[i].val;
+
+		if (r >= 0x106a0000U && r < 0x106b0000U)
+			seen_hdmi = true;
+		if (pre_hdmi_only && seen_hdmi)
+			break;
+		if (hdmi_and_after && !seen_hdmi)
+			continue;
+		if (hdmi_and_after && r == 0x106a0834U)
+			continue;
+
+		bcm_w32(par, r, v);
+		if (r == 0x106a0a84U || r == 0x10423110U)
+			udelay(200);
+	}
+}
+
+static void bcm7429_apply_vec_and_rm(struct bcm7429_fb_par *par,
+				     const void *tbl_ptr, size_t count)
+{
+	const struct { u32 reg, val; } *tbl = tbl_ptr;
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		u32 r = tbl[i].reg;
+		u32 v = tbl[i].val;
+
+		bcm_w32(par, r, v);
+		if (r == 0x106a0ab0U && v == 0x00000001U) {
+			bcm_rmw32(par, 0x106a0a98U, 0xfcffffffU, 0x02000000U);
+			bcm_rmw32(par, 0x106a0a90U, 0xc00fffffU, 0x2a300000U);
+			bcm_rmw32(par, 0x106a0a9cU, 0xfffffff3U, 0x0000000cU);
+			udelay(200);
+			bcm_rmw32(par, 0x106a0a9cU, 0xfffffff3U, 0x00000000U);
+			udelay(200);
+		}
+		if (r == 0x10683680U)
+			bcm_rmw32(par, 0x106a0b00U, 0xffffc000U, 0x00000900U);
+	}
+	bcm_w32(par, 0x106a0ab0U, 0x00000000U);
+}
+
+static void bcm7429_hw_modeset(struct bcm7429_fb_par *par, bool is_1080p,
+			       const struct bcm7429_fb_video_cfg *cfg, u32 scanout_pa)
+{
+	void __iomem *rdc = par->mmio + BCM7429_RDC_OFF;
+	u32 hw_cfg;
+	int d;
+
+	/* Zero NOP landing zone at RUL + 0x2000 and disarm all 32 RDC slots */
+	for (d = 0; d < 16; d++)
+		__raw_writel(0, &par->rul[BCM7429_RUL_NOP_OFF / 4 + d]);
+	wmb();
+
+	for (d = 0; d < 32; d++) {
+		u32 off = 0x200 + d * 0x10;
+
+		if (__raw_readl(rdc + off + 4) & 0x80000000U) {
+			__raw_writel((u32)(par->rul_phys + BCM7429_RUL_NOP_OFF), rdc + off + 0);
+			__raw_writel(0x80fb0000U, rdc + off + 4);
+			__raw_writel(0x00000001U, rdc + off + 8);
+			udelay(200);
+		}
+		__raw_writel(0x687f0000U, rdc + off + 4);
+		__raw_writel(0x00000000U, rdc + off + 0);
+	}
+	mdelay(20);
+
+	/* Ungate CLKGEN BVN, VEC, and HDMI_TX / DVP_HT clocks */
+	bcm7429_apply_cpu_tbl(par, bcm7429_display_clks,
+			      ARRAY_SIZE(bcm7429_display_clks), false, false);
+	bcm_rmw32(par, 0x104202bcU, ~0x1fU, 0x1fU);
+	bcm_rmw32(par, 0x1042030cU, ~0x1fU, 0x00U);
+	bcm_rmw32(par, 0x1042031cU, ~0x03U, 0x03U);
+	bcm_rmw32(par, 0x10420340U, ~0x08U, 0x08U);
+	bcm_rmw32(par, 0x10420348U, ~0x01U, 0x00U);
+	bcm_rmw32(par, 0x10420424U, ~0x01U, 0x00U);
+
+	/* Pulse HDMI_TX core soft reset prior to RM/PLL configuration */
+	bcm_w32(par, 0x106a0834U, 0x40000000U);
+	udelay(200);
+	bcm_w32(par, 0x106a0834U, 0x00000000U);
+	udelay(200);
+
+	if (is_1080p) {
+		bcm7429_apply_cpu_tbl(par, bcm7429_cpu_init_1080p,
+				      ARRAY_SIZE(bcm7429_cpu_init_1080p), true, false);
+		bcm7429_apply_cpu_tbl(par, bcm7429_vnet_1080p,
+				      ARRAY_SIZE(bcm7429_vnet_1080p), false, false);
+		bcm7429_apply_vec_and_rm(par, bcm7429_vec_rul_1080p,
+					 ARRAY_SIZE(bcm7429_vec_rul_1080p));
+		bcm7429_apply_cpu_tbl(par, bcm7429_cpu_init_1080p,
+				      ARRAY_SIZE(bcm7429_cpu_init_1080p), false, true);
+	} else {
+		bcm7429_apply_cpu_tbl(par, bcm7429_cpu_init_720p,
+				      ARRAY_SIZE(bcm7429_cpu_init_720p), true, false);
+		bcm7429_apply_cpu_tbl(par, bcm7429_vnet_720p,
+				      ARRAY_SIZE(bcm7429_vnet_720p), false, false);
+		bcm7429_apply_vec_and_rm(par, bcm7429_vec_rul_720p,
+					 ARRAY_SIZE(bcm7429_vec_rul_720p));
+		bcm7429_apply_cpu_tbl(par, bcm7429_cpu_init_720p,
+				      ARRAY_SIZE(bcm7429_cpu_init_720p), false, true);
+
+		/* PCB CK/CH2 lane swap + 60mA TMDS drive + CEA-861 720p60 scheduler */
+		bcm_w32(par, 0x106a0890U, 0x76235410U);
+		bcm_w32(par, 0x106a0a84U, 0x0000000bU);
+		udelay(200);
+		bcm_w32(par, 0x106a0a80U, 0x00000030U);
+		bcm_w32(par, 0x106a0a84U, 0x00000000U);
+		udelay(500);
+		bcm_w32(par, 0x106a0a88U, 0xc3c0f03cU);
+		bcm_w32(par, 0x106a0a8cU, 0x0009183cU);
+		bcm_rmw32(par, 0x106a0a90U, 0xc00fffffU, 0x2a300000U);
+		bcm_w32(par, 0x106a095cU, 0x00000003U);
+		bcm_w32(par, 0x106a08d8U, 0x006ec500U);
+		bcm_w32(par, 0x106a08dcU, 0x00dc0028U);
+		bcm_w32(par, 0x106a08e0U, 0x050502d0U);
+		bcm_w32(par, 0x106a08e4U, 0x00000014U);
+		bcm_w32(par, 0x106a08e8U, 0x050502d0U);
+		bcm_w32(par, 0x106a08ecU, 0x00000014U);
+		bcm_w32(par, 0x106a08f4U, 0x00000000U);
+		bcm_w32(par, 0x106a08d0U, 0x00000083U);
+		bcm_w32(par, 0x106a0874U, 0x00000000U);
+		bcm_w32(par, 0x106a08b0U, 0x00010010U);
+		bcm_w32(par, 0x106a0894U, 0x000000ffU);
+		bcm_w32(par, 0x106a08acU, 0x21000403U);
+		bcm_w32(par, 0x106a08d4U, 0x000cb009U);
+		bcm_w32(par, 0x106a0960U, 0x00000010U);
+		bcm_w32(par, 0x106a095cU, 0x80000003U);
+		bcm_w32(par, 0x106a0c24U, 0x000d0282U);
+		bcm_w32(par, 0x106a0c28U, 0x00a85172U);
+		bcm_w32(par, 0x106a0c2cU, 0x00000004U);
+		/* CEA-861 Audio InfoFrame (2-ch L-PCM) for 720p HDMI audio */
+		bcm_w32(par, 0x106a0c48U, 0x000a0184U);
+		bcm_w32(par, 0x106a0c4cU, 0x00000170U);
+		for (d = 0; d < 7; d++)
+			bcm_w32(par, 0x106a0c50U + d * 4, 0x00000000U);
+		bcm_w32(par, 0x106a08b0U, 0x0001001eU);
+		bcm_w32(par, 0x106a0868U, 0x00002002U);
+		bcm_w32(par, 0x106a0868U, 0x00002042U);
+		bcm_w32(par, 0x106a0868U, 0x00006002U);
+		bcm_w32(par, 0x106a0868U, 0x00006042U);
+	}
+
+	hw_cfg = bcm_r32(par, 0x10641004U);
+	par->has_vscl = !!(hw_cfg & BCM7429_GFD_HW_CFG_VSCL);
+	par->max_linebuf_w = (hw_cfg & BCM7429_GFD_HW_CFG_LINEBUF_MASK) >>
+			     BCM7429_GFD_HW_CFG_LINEBUF_SHFT;
+	if (!par->max_linebuf_w)
+		par->max_linebuf_w = 1280U;
+
+	__raw_writel(0x00000000U, rdc + 0x908);
+	mdelay(10);
+
+	par->is_1080p = is_1080p;
+	bcm7429_commit_plane_rul(par, cfg, scanout_pa);
+}
+
+static void bcm7429_fill_var_rgb(struct fb_var_screeninfo *var, bool is_1080p,
+				 resource_size_t vram_size)
+{
+	u32 w = is_1080p ? 1920U : 1280U;
+	u32 h = is_1080p ? 1080U : 720U;
+	u32 pitch = w * 4U;
+
+	var->xres = w;
+	var->yres = h;
+	var->xres_virtual = w;
+	var->yres_virtual = min_t(u32, h * 2U, (u32)(vram_size / pitch));
+	var->xoffset = 0;
+	var->yoffset = 0;
+	var->bits_per_pixel = 32;
+	var->nonstd = 0;
+
+	var->red.offset = 16;
+	var->red.length = 8;
+	var->green.offset = 8;
+	var->green.length = 8;
+	var->blue.offset = 0;
+	var->blue.length = 8;
+	var->transp.offset = 24;
+	var->transp.length = 8;
+
+	var->activate = FB_ACTIVATE_NOW;
+	var->vmode = FB_VMODE_NONINTERLACED;
+	var->pixclock = is_1080p ? 6734 : 13468;
+	var->left_margin = is_1080p ? 148 : 220;
+	var->right_margin = is_1080p ? 88 : 110;
+	var->upper_margin = is_1080p ? 36 : 20;
+	var->lower_margin = is_1080p ? 4 : 5;
+	var->hsync_len = is_1080p ? 44 : 40;
+	var->vsync_len = 5;
+}
+
+static void bcm7429_restore_console_locked(struct fb_info *info)
+{
+	struct bcm7429_fb_par *par = info->par;
+	struct bcm7429_fb_video_cfg cfg;
+	u64 off;
+	u32 scanout_pa;
+
+	bcm7429_default_console_cfg(par, &cfg);
+	if (info->var.nonstd != 0 || info->fix.line_length != cfg.out_pitch) {
+		bcm7429_fill_var_rgb(&info->var, par->is_1080p, par->vram_size);
+		info->fix.line_length = cfg.out_pitch;
+	}
+	off = (u64)info->var.yoffset * cfg.out_pitch +
+	      (u64)info->var.xoffset * 4U;
+	if (off + cfg.out_buf_size > par->vram_size)
+		off = 0;
+	scanout_pa = (u32)par->fb_phys + (u32)off;
+	bcm7429_commit_plane_rul(par, &cfg, scanout_pa);
+	par->video_active = false;
+	par->mfd0_active = false;
+}
+
+static inline void bcm7429_update_src_start_locked(struct bcm7429_fb_par *par,
+						   u32 scanout_pa)
+{
+	u32 __iomem *rul = bcm7429_rul_slot_ptr(par, par->active_rul_slot);
+
+	__raw_writel(scanout_pa, &rul[par->src_start_rul_idx]);
+	wmb();
+}
+
+static int bcm7429_fb_open(struct fb_info *info, int user)
+{
+	struct bcm7429_fb_par *par = info->par;
+
+	if (user) {
+		mutex_lock(&par->mode_lock);
+		par->fb_openers++;
+		mutex_unlock(&par->mode_lock);
+	}
+	return 0;
+}
+
+static int bcm7429_fb_release(struct fb_info *info, int user)
+{
+	struct bcm7429_fb_par *par = info->par;
+
+	if (user) {
+		mutex_lock(&par->mode_lock);
+		if (par->fb_openers > 0)
+			par->fb_openers--;
+		if (par->fb_openers == 0 && (par->video_active || par->mfd0_active))
+			bcm7429_restore_console_locked(info);
+		mutex_unlock(&par->mode_lock);
+	}
+	return 0;
+}
+
+static int bcm7429_fb_mmap(struct fb_info *info, struct vm_area_struct *vma)
+{
+	struct bcm7429_fb_par *par = info->par;
+	unsigned long start = par->fb_phys;
+	unsigned long len = par->vram_size;
+	unsigned long pages = PAGE_ALIGN(len) >> PAGE_SHIFT;
+
+	if (vma->vm_pgoff >= pages)
+		return -EINVAL;
+
+	/*
+	 * Explicit CCA=7 (_CACHE_UNCACHED_ACCELERATED) on BMIPS5000:
+	 * arch/mips/include/asm/video.h forces pgprot_noncached() (CCA=2) in
+	 * fb_io_mmap(), and arch/mips/kernel/cpu-probe.c leaves
+	 * cpu_data[].writecombine = _CACHE_UNCACHED in cpu_probe_broadcom().
+	 */
+	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+	vma->vm_page_prot = bcm7429_pgprot_for_mode(vma->vm_page_prot, par->map_mode);
+
+	return vm_iomap_memory(vma, start, len);
+}
+
+static int bcm7429_fb_setcolreg(unsigned int regno, unsigned int red,
+				unsigned int green, unsigned int blue,
+				unsigned int transp, struct fb_info *info)
+{
+	u32 *pal = info->pseudo_palette;
+
+	if (regno >= PSEUDO_PALETTE_SIZE)
+		return -EINVAL;
+
+	pal[regno] = 0xff000000U |
+		     ((red   >> 8) << 16) |
+		     ((green >> 8) << 8)  |
+		     ((blue  >> 8) << 0);
+	return 0;
+}
+
+static int bcm7429_fb_check_var(struct fb_var_screeninfo *var,
+				struct fb_info *info)
+{
+	struct bcm7429_fb_par *par = info->par;
+
+	if (var->nonstd == BCM7429_FOURCC_YUYV ||
+	    var->nonstd == BCM7429_FOURCC_UYVY) {
+		struct bcm7429_fb_video_cfg cfg;
+		u32 yoff = var->yoffset;
+		u32 xoff = var->xoffset;
+		int ret;
+
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.src_w = var->xres;
+		cfg.src_h = var->yres;
+		cfg.pixfmt = (var->nonstd == BCM7429_FOURCC_YUYV) ?
+			     BCM7429_PIXFMT_YUYV : BCM7429_PIXFMT_UYVY;
+		cfg.csc = BCM7429_CSC_AUTO;
+		cfg.num_buffers = 3;
+
+		ret = bcm7429_validate_video_cfg(par, &cfg);
+		if (ret)
+			return ret;
+
+		var->bits_per_pixel = 16;
+		var->xres_virtual = cfg.out_pitch / 2U;
+		var->yres_virtual = min_t(u32, cfg.src_h * cfg.out_num_buffers,
+					  (u32)(par->vram_size / cfg.out_pitch));
+		var->xoffset = (xoff + var->xres <= var->xres_virtual) ? (xoff & ~1U) : 0;
+		var->yoffset = (yoff + var->yres <= var->yres_virtual) ? yoff : 0;
+		var->red.offset = 0;
+		var->red.length = 0;
+		var->green.offset = 0;
+		var->green.length = 0;
+		var->blue.offset = 0;
+		var->blue.length = 0;
+		var->transp.offset = 0;
+		var->transp.length = 0;
+		return 0;
+	}
+
+	{
+		bool want_1080p = (var->xres > 1280 || var->yres > 720);
+		u32 yoff = var->yoffset;
+		u32 xoff = var->xoffset;
+
+		bcm7429_fill_var_rgb(var, want_1080p, par->vram_size);
+		if (yoff + var->yres <= var->yres_virtual)
+			var->yoffset = yoff;
+		if (xoff + var->xres <= var->xres_virtual)
+			var->xoffset = xoff;
+	}
+	return 0;
+}
+
+static int bcm7429_fb_set_par(struct fb_info *info)
+{
+	struct bcm7429_fb_par *par = info->par;
+	struct bcm7429_fb_video_cfg cfg;
+	u32 scanout_pa;
+	int ret = 0;
+
+	mutex_lock(&par->mode_lock);
+
+	if (info->var.nonstd == BCM7429_FOURCC_YUYV ||
+	    info->var.nonstd == BCM7429_FOURCC_UYVY) {
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.src_w = info->var.xres;
+		cfg.src_h = info->var.yres;
+		cfg.pixfmt = (info->var.nonstd == BCM7429_FOURCC_YUYV) ?
+			     BCM7429_PIXFMT_YUYV : BCM7429_PIXFMT_UYVY;
+		cfg.csc = BCM7429_CSC_AUTO;
+		cfg.num_buffers = 3;
+
+		ret = bcm7429_validate_video_cfg(par, &cfg);
+		if (ret)
+			goto out;
+
+		info->fix.line_length = cfg.out_pitch;
+		scanout_pa = (u32)par->fb_phys +
+			     info->var.yoffset * cfg.out_pitch +
+			     info->var.xoffset * 2U;
+		bcm7429_commit_plane_rul(par, &cfg, scanout_pa);
+		par->video_active = true;
+		par->mfd0_active = false;
+		goto out;
+	}
+
+	{
+		bool want_1080p = (info->var.xres >= 1920);
+		u32 pitch = info->var.xres * 4U;
+
+		info->fix.line_length = pitch;
+		scanout_pa = (u32)par->fb_phys +
+			     info->var.yoffset * pitch +
+			     info->var.xoffset * 4U;
+
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.src_w = info->var.xres;
+		cfg.src_h = info->var.yres;
+		cfg.src_pitch = pitch;
+		cfg.dst_w = info->var.xres;
+		cfg.dst_h = info->var.yres;
+		cfg.pixfmt = BCM7429_PIXFMT_XRGB8888;
+		cfg.csc = BCM7429_CSC_BT709;
+		cfg.out_canvas_w = info->var.xres;
+		cfg.out_canvas_h = info->var.yres;
+		cfg.out_pitch = pitch;
+		cfg.out_buf_size = pitch * info->var.yres;
+		cfg.out_num_buffers = min_t(u32, 2U, (u32)(par->vram_size / cfg.out_buf_size));
+
+		if (want_1080p != par->is_1080p)
+			bcm7429_hw_modeset(par, want_1080p, &cfg, scanout_pa);
+		else
+			bcm7429_commit_plane_rul(par, &cfg, scanout_pa);
+		par->video_active = false;
+		par->mfd0_active = false;
+	}
+
+out:
+	mutex_unlock(&par->mode_lock);
+	return ret;
+}
+
+static int bcm7429_fb_pan_display(struct fb_var_screeninfo *var,
+				  struct fb_info *info)
+{
+	struct bcm7429_fb_par *par = info->par;
+	unsigned long flags;
+	u64 offset;
+	u32 pitch, bpp;
+	int ret = 0;
+
+	spin_lock_irqsave(&par->rul_lock, flags);
+	if (par->video_active) {
+		pitch = par->active_cfg.out_pitch;
+		bpp = bcm7429_pixfmt_bpp(par->active_cfg.pixfmt);
+		offset = (u64)var->yoffset * pitch + (u64)var->xoffset * bpp;
+		if (offset >= par->vram_size ||
+		    par->active_cfg.out_buf_size > par->vram_size - offset) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+	} else {
+		pitch = info->fix.line_length;
+		if (var->yoffset + info->var.yres > info->var.yres_virtual ||
+		    var->xoffset + info->var.xres > info->var.xres_virtual) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		offset = (u64)var->yoffset * pitch + (u64)var->xoffset * 4U;
+		if (offset >= par->vram_size) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+	}
+
+	bcm7429_update_src_start_locked(par, (u32)par->fb_phys + (u32)offset);
+
+out_unlock:
+	spin_unlock_irqrestore(&par->rul_lock, flags);
+	return ret;
+}
+
+static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
+			    unsigned long arg)
+{
+	struct bcm7429_fb_par *par = info->par;
+	void __user *argp = (void __user *)arg;
+
+	switch (cmd) {
+	case BCM7429_FB_SET_VIDEO_MODE: {
+		struct bcm7429_fb_video_cfg cfg;
+		int ret;
+
+		if (copy_from_user(&cfg, argp, sizeof(cfg)))
+			return -EFAULT;
+
+		mutex_lock(&par->mode_lock);
+		ret = bcm7429_validate_video_cfg(par, &cfg);
+		if (!ret) {
+			bcm7429_commit_plane_rul(par, &cfg, (u32)par->fb_phys);
+			par->video_active = true;
+			par->mfd0_active = false;
+		}
+		mutex_unlock(&par->mode_lock);
+
+		if (ret)
+			return ret;
+		if (copy_to_user(argp, &cfg, sizeof(cfg)))
+			return -EFAULT;
+		return 0;
+	}
+	case BCM7429_FB_RESET_CONSOLE_MODE:
+		mutex_lock(&par->mode_lock);
+		bcm7429_restore_console_locked(info);
+		mutex_unlock(&par->mode_lock);
+		return 0;
+	case BCM7429_FB_FLIP_BUFFER: {
+		struct bcm7429_fb_flip flip;
+		unsigned long flags;
+		u32 offset;
+		int ret = 0;
+
+		if (copy_from_user(&flip, argp, sizeof(flip)))
+			return -EFAULT;
+
+		spin_lock_irqsave(&par->rul_lock, flags);
+		if (flip.offset) {
+			offset = flip.offset;
+			if (offset >= par->vram_size ||
+			    par->active_cfg.out_buf_size > par->vram_size - offset)
+				ret = -EINVAL;
+		} else {
+			if (!par->active_cfg.out_num_buffers ||
+			    flip.buf_index >= par->active_cfg.out_num_buffers)
+				ret = -EINVAL;
+			else
+				offset = flip.buf_index * par->active_cfg.out_buf_size;
+		}
+		if (!ret)
+			bcm7429_update_src_start_locked(par, (u32)par->fb_phys + offset);
+		spin_unlock_irqrestore(&par->rul_lock, flags);
+		return ret;
+	}
+	case BCM7429_FB_GET_VIDEO_MODE: {
+		struct bcm7429_fb_video_cfg cfg;
+
+		mutex_lock(&par->mode_lock);
+		cfg = par->active_cfg;
+		mutex_unlock(&par->mode_lock);
+		if (copy_to_user(argp, &cfg, sizeof(cfg)))
+			return -EFAULT;
+		return 0;
+	}
+	case BCM7429_FB_SET_MFD0_VIDEO: {
+		struct bcm7429_fb_mfd0_cfg cfg;
+		int ret;
+
+		if (copy_from_user(&cfg, argp, sizeof(cfg)))
+			return -EFAULT;
+
+		mutex_lock(&par->mode_lock);
+		ret = bcm7429_validate_mfd0_cfg(par, &cfg);
+		if (!ret) {
+			bcm7429_commit_mfd0_rul(par, &cfg);
+			par->mfd0_active = true;
+			par->video_active = false;
+		}
+		mutex_unlock(&par->mode_lock);
+
+		if (ret)
+			return ret;
+		if (copy_to_user(argp, &cfg, sizeof(cfg)))
+			return -EFAULT;
+		return 0;
+	}
+	case BCM7429_FB_FLIP_MFD0: {
+		struct bcm7429_fb_mfd0_flip flip;
+		struct bcm7429_fb_mfd0_cfg cfg;
+		int ret = 0;
+
+		if (copy_from_user(&flip, argp, sizeof(flip)))
+			return -EFAULT;
+		if (!flip.luma_pa || !flip.chroma_pa)
+			return -EINVAL;
+
+		mutex_lock(&par->mode_lock);
+		if (!par->mfd0_active) {
+			ret = -EINVAL;
+		} else {
+			cfg = par->active_mfd0;
+			cfg.luma_pa = flip.luma_pa;
+			cfg.chroma_pa = flip.chroma_pa;
+			if (flip.luma_stripe_h) {
+				if (flip.luma_stripe_h < 16 || (flip.luma_stripe_h & 15U))
+					ret = -EINVAL;
+				else
+					cfg.luma_stripe_h = flip.luma_stripe_h;
+			}
+			if (!ret && flip.chroma_stripe_h) {
+				if (flip.chroma_stripe_h < 16 || (flip.chroma_stripe_h & 15U))
+					ret = -EINVAL;
+				else
+					cfg.chroma_stripe_h = flip.chroma_stripe_h;
+			}
+			if (!ret)
+				bcm7429_commit_mfd0_rul(par, &cfg);
+		}
+		mutex_unlock(&par->mode_lock);
+		return ret;
+	}
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct fb_ops bcm7429_fb_ops = {
+	.owner		= THIS_MODULE,
+	__FB_DEFAULT_IOMEM_OPS_RDWR,
+	__FB_DEFAULT_IOMEM_OPS_DRAW,
+	.fb_mmap	= bcm7429_fb_mmap,
+	.fb_open	= bcm7429_fb_open,
+	.fb_release	= bcm7429_fb_release,
+	.fb_ioctl	= bcm7429_fb_ioctl,
+	.fb_setcolreg	= bcm7429_fb_setcolreg,
+	.fb_check_var	= bcm7429_fb_check_var,
+	.fb_set_par	= bcm7429_fb_set_par,
+	.fb_pan_display	= bcm7429_fb_pan_display,
+};
+
+static int bcm7429_fb_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *mem_np;
+	struct resource mem_res;
+	struct fb_info *info;
+	struct bcm7429_fb_par *par;
+	struct bcm7429_fb_video_cfg init_cfg;
+	bool init_1080p = true;
+	unsigned long prot_cca;
+	u32 i, pixels;
+	u32 __iomem *fb32;
+	int ret;
+
+	mem_np = of_parse_phandle(dev->of_node, "memory-region", 0);
+	if (!mem_np)
+		return dev_err_probe(dev, -ENODEV, "missing memory-region phandle\n");
+
+	ret = of_address_to_resource(mem_np, 0, &mem_res);
+	of_node_put(mem_np);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to parse memory-region\n");
+
+	if (resource_size(&mem_res) < 0x00800000U + BCM7429_RUL_RSVD_SIZE)
+		return dev_err_probe(dev, -EINVAL, "fb memory-region too small\n");
+
+	if (mode_option && (!strncmp(mode_option, "720", 3) ||
+			    !strncmp(mode_option, "1280", 4)))
+		init_1080p = false;
+
+	info = framebuffer_alloc(sizeof(*par), dev);
+	if (!info)
+		return -ENOMEM;
+
+	par = info->par;
+	mutex_init(&par->mode_lock);
+	spin_lock_init(&par->rul_lock);
+
+	par->fb_phys = mem_res.start;
+	par->fb_total_size = resource_size(&mem_res);
+	par->vram_size = par->fb_total_size - BCM7429_RUL_RSVD_SIZE;
+	par->rul_phys = par->fb_phys + par->vram_size;
+	par->is_1080p = init_1080p;
+	par->map_mode = (map_mode_opt && !strcmp(map_mode_opt, "uc")) ?
+			BCM7429_MAP_UC : BCM7429_MAP_WC;
+
+	par->mmio = devm_ioremap(dev, BCM7429_RBUS_BASE, BCM7429_RBUS_SIZE);
+	if (!par->mmio) {
+		ret = -ENOMEM;
+		goto err_release;
+	}
+
+	/* Keep RDC RUL uncached (CKSEG1) so DMA immediately observes writes */
+	par->rul = devm_ioremap(dev, par->rul_phys, BCM7429_RUL_RSVD_SIZE);
+	if (!par->rul) {
+		ret = -ENOMEM;
+		goto err_release;
+	}
+
+	/*
+	 * Call ioremap_prot() with explicit _CACHE_UNCACHED_ACCELERATED (CCA=7)
+	 * so arch/mips/mm/ioremap.c creates a TLB WC mapping instead of taking
+	 * the low-512MB CKSEG1ADDR() shortcut when writecombine == _CACHE_UNCACHED.
+	 */
+	prot_cca = bcm7429_cache_attr(par->map_mode);
+	info->screen_base = ioremap_prot(par->fb_phys, par->vram_size, prot_cca);
+	if (!info->screen_base) {
+		dev_warn(dev, "ioremap_prot(cca=%lu) failed, falling back to uncached\n",
+			 prot_cca);
+		par->map_mode = BCM7429_MAP_UC;
+		info->screen_base = ioremap(par->fb_phys, par->vram_size);
+		if (!info->screen_base) {
+			ret = -ENOMEM;
+			goto err_release;
+		}
+	}
+	info->screen_size = par->vram_size;
+
+	/* Initialize VRAM to opaque black (0xff000000) */
+	fb32 = (u32 __iomem *)info->screen_base;
+	pixels = par->vram_size / 4;
+	for (i = 0; i < pixels; i++)
+		__raw_writel(0xff000000U, &fb32[i]);
+	wmb();
+
+	strscpy(info->fix.id, "bcm7429-fb", sizeof(info->fix.id));
+	info->fix.type = FB_TYPE_PACKED_PIXELS;
+	info->fix.visual = FB_VISUAL_TRUECOLOR;
+	info->fix.xpanstep = 1;
+	info->fix.ypanstep = 1;
+	info->fix.accel = FB_ACCEL_NONE;
+	info->fix.smem_start = par->fb_phys;
+	info->fix.smem_len = par->vram_size;
+
+	bcm7429_fill_var_rgb(&info->var, init_1080p, par->vram_size);
+	info->fix.line_length = info->var.xres * 4U;
+
+	info->fbops = &bcm7429_fb_ops;
+	info->pseudo_palette = par->pseudo_palette;
+
+	bcm7429_default_console_cfg(par, &init_cfg);
+	bcm7429_hw_modeset(par, init_1080p, &init_cfg, (u32)par->fb_phys);
+
+	platform_set_drvdata(pdev, info);
+	ret = register_framebuffer(info);
+	if (ret < 0)
+		goto err_unmap;
+
+	dev_info(dev,
+		 "BCM7429 HDMI fb%d: %ux%u@60Hz (%ux%u virtual) PA=0x%08llx VA=%p map=%s(CCA=%u) linebuf=%u vscl=%u\n",
+		 info->node, info->var.xres, info->var.yres,
+		 info->var.xres_virtual, info->var.yres_virtual,
+		 (unsigned long long)par->fb_phys, info->screen_base,
+		 par->map_mode == BCM7429_MAP_WC ? "wc" : "uc",
+#ifdef CONFIG_MIPS
+		 (unsigned int)(bcm7429_cache_attr(par->map_mode) >> _CACHE_SHIFT),
+#else
+		 0U,
+#endif
+		 par->max_linebuf_w, par->has_vscl ? 1U : 0U);
+	return 0;
+
+err_unmap:
+	iounmap(info->screen_base);
+err_release:
+	framebuffer_release(info);
+	return ret;
+}
+
+static void bcm7429_fb_remove(struct platform_device *pdev)
+{
+	struct fb_info *info = platform_get_drvdata(pdev);
+
+	if (info) {
+		unregister_framebuffer(info);
+		if (info->screen_base)
+			iounmap(info->screen_base);
+		framebuffer_release(info);
+	}
+}
+
+static const struct of_device_id bcm7429_fb_of_match[] = {
+	{ .compatible = "brcm,bcm7429-fb" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, bcm7429_fb_of_match);
+
+static struct platform_driver bcm7429_fb_driver = {
+	.probe		= bcm7429_fb_probe,
+	.remove		= bcm7429_fb_remove,
+	.driver		= {
+		.name		= "bcm7429-fb",
+		.of_match_table	= bcm7429_fb_of_match,
+	},
+};
+module_platform_driver(bcm7429_fb_driver);
+
+MODULE_DESCRIPTION("Broadcom BCM7429 HDMI / BVN GFD_0 Framebuffer Driver (WC + YUYV + HW Scaler)");
+MODULE_LICENSE("GPL");

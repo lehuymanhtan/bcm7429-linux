@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-2.0
+/dts-v1/;
+
+#include "bcm7429.dtsi"
+
+/ {
+	compatible = "brcm,bcm7429-stb", "brcm,bcm7429";
+	model = "Broadcom BCM7429B0 STB";
+
+	aliases {
+		/* Internal 4GB eMMC is on sdhci1 (0x10413700) — map to mmcblk0 */
+		mmc0 = &sdhci1;
+		mmc1 = &sdhci0;
+		ethernet0 = &enet0;
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x10000000>,
+		      <0x20000000 0x30000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* 16 MB contiguous scanout carveout for BVN GFD_0 / HDMI fb0 */
+		fb_mem: framebuffer@8400000 {
+			reg = <0x08400000 0x01000000>;
+			no-map;
+		};
+
+		/* 64 MB contiguous carveout for AVD0/SVD0 H.264 decoder */
+		avd_mem: avd@c000000 {
+			reg = <0x0c000000 0x04000000>;
+			no-map;
+		};
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "console=ttyS0,115200 console=tty0 earlycon root=/dev/mmcblk0p2 rootfstype=ext4 rw rootwait";
+	};
+
+	hdmi-framebuffer {
+		compatible = "brcm,bcm7429-fb";
+		memory-region = <&fb_mem>;
+		status = "okay";
+	};
+
+	avd-memory {
+		compatible = "brcm,bcm7429-avd-mem";
+		memory-region = <&avd_mem>;
+		status = "okay";
+	};
+
+	hdmi-audio {
+		compatible = "brcm,bcm7429-audio";
+		status = "okay";
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&uart1 {
+	status = "okay";
+};
+
+&uart2 {
+	status = "okay";
+};
+
+&enet0 {
+	/*
+	 * No hardcoded MAC address in public DTS; bcmgenet falls back to a
+	 * random MAC unless configured via userspace or ETH_MAC at build time.
+	 */
+	status = "okay";
+};
+
+&ehci0 {
+	status = "okay";
+};
+
+&ohci0 {
+	status = "okay";
+};
+
+&ehci1 {
+	status = "okay";
+};
+
+&ohci1 {
+	status = "okay";
+};
+
+&ehci2 {
+	status = "okay";
+};
+
+&ohci2 {
+	status = "okay";
+};
+
+&ehci3 {
+	status = "okay";
+};
+
+&ohci3 {
+	status = "okay";
+};
+
+&sdhci1 {
+	bus-width = <8>;
+	non-removable;
+	status = "okay";
+};
+
+&sdhci0 {
+	status = "okay";
+};
+
+&sata {
+	status = "okay";
+};
+
+&sata_phy {
+	status = "okay";
+};
