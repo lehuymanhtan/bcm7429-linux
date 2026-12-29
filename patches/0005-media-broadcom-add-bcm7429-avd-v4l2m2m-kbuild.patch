@@ -1,0 +1,32 @@
+--- a/drivers/media/platform/broadcom/Kconfig
++++ b/drivers/media/platform/broadcom/Kconfig
+@@ -21,3 +21,22 @@ config VIDEO_BCM2835_UNICAM
+ 
+ 	  To compile this driver as a module, choose M here. The module will be
+ 	  called bcm2835-unicam.
++
++config VIDEO_BCM7429_AVD
++	tristate "Broadcom BCM7429 AVD0/SVD0 Multi-Codec V4L2 M2M hardware decoder"
++	depends on V4L_MEM2MEM_DRIVERS
++	depends on VIDEO_DEV && OF
++	depends on MIPS || COMPILE_TEST
++	select V4L2_MEM2MEM_DEV
++	select VIDEOBUF2_VMALLOC
++	select FW_LOADER
++	help
++	  Pure open-source V4L2 memory-to-memory stateful hardware video
++	  decoder driver for Broadcom BCM7429B0 (AVD0/SVD0 + XPT_RAVE).
++	  Supports H.264, MPEG-2, MPEG-1, MPEG-4 Part 2, VC-1 AP, VP8, and
++	  H.263, enabling native hardware-accelerated decoding in FFmpeg and
++	  mpv via *_v4l2m2m.
++
++	  Requires the three ARCompact firmware ELF files in
++	  /lib/firmware/brcm/ (BXVD_IMG_ELF_DecOuter.elf,
++	  BXVD_IMG_ELF_DecInner.elf, and BXVD_IMG_ELF_DecBase.elf).
+--- a/drivers/media/platform/broadcom/Makefile
++++ b/drivers/media/platform/broadcom/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
+ obj-$(CONFIG_VIDEO_BCM2835_UNICAM) += bcm2835-unicam.o
++obj-$(CONFIG_VIDEO_BCM7429_AVD) += bcm7429-avd/

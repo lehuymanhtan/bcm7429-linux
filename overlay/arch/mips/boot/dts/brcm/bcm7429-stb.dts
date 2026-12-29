@@ -75,8 +75,10 @@
 
 &enet0 {
 	/*
-	 * No hardcoded MAC address in public DTS; bcmgenet falls back to a
-	 * random MAC unless configured via userspace or ETH_MAC at build time.
+	 * No hardcoded MAC address in public DTS. When CONFIG_BMIPS_CFE_ETH_MAC=y,
+	 * early boot reads the board's factory MAC from CFE NVRAM (ETH0_HWADDR)
+	 * and falls back to a random MAC if missing/invalid (or use ETH_MAC at
+	 * build time to override).
 	 */
 	status = "okay";
 };
@@ -128,5 +130,10 @@
 };
 
 &sata_phy {
+	status = "okay";
+};
+
+&avd0 {
+	memory-region = <&avd_mem>;
 	status = "okay";
 };

@@ -291,6 +291,16 @@
 			interrupts = <35>;
 			status = "disabled";
 		};
+
+		avd0: video-codec@0 {
+			compatible = "brcm,bcm7429-avd";
+			reg = <0x000000 0x180000>, <0x220000 0x004000>;
+			reg-names = "avd", "rave";
+			brcm,sun-top-ctrl = <&sun_top_ctrl>;
+			interrupt-parent = <&periph_intc>;
+			interrupts = <37>;
+			status = "disabled";
+		};
 	};
 
 	memory_controllers {

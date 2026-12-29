@@ -16,6 +16,7 @@ This repository uses a lightweight **overlay + patches** layout against official
 | **SATA3 AHCI** | `brcm,bcm7425-ahci` + `brcm,bcm7425-sata-phy` | Working |
 | **HDMI Display (`fb0`)** | Open-source `bcm7429_fb` (BVN `GFD_0`/`CMP_0`/`RDC` + `VEC` + `HDMI_TX`, BMIPS5000 `CCA=7` write-combining, `720p60`/`1080p60`, native `YUYV`/`UYVY`, hardware `USCL`/`VSCL` upscaling, zero-copy `MFD_0` plane) | Working |
 | **HDMI & Analog RCA Audio** | Open-source `snd-bcm7429` (`AUD_FMM` DMA -> `HDMI MAI` + `HIFIDAC0`, zero DSP firmware) | Working |
+| **AVD0 Video Decoder (`v4l2m2m`)** | Open-source `bcm7429-avd` stateful V4L2 M2M multi-codec decoder (`/dev/video0`: `H.264`, `MPEG-2`, `MPEG-1`, `MPEG-4`, `VC-1`, `VP8`, `H.263` -> `NV12`/`YUV420`/`YUYV`, `request_firmware()` + `SVD0_0_CPU_INTR` IRQ, native FFmpeg/mpv `*_v4l2m2m`) | Working |
 | **AVD0 H.264 Decoder Memory** | Open-source `bcm7429_avd_mem` (`/dev/bcm7429-avd`, 64 MB cached/uncached mmap + L1/L2 cache sync ioctls) | Working |
 
 ## Repository Structure

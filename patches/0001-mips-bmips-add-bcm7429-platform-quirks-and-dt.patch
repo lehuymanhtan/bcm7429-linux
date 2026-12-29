@@ -19,17 +19,39 @@
  config DT_BCM97435SVMB
  	bool "BCM97435SVMB"
  	select BUILTIN_DTB
+@@ -80,4 +85,18 @@
+ 
+ endchoice
+ 
++config BMIPS_CFE_ETH_MAC
++	bool "Use factory Ethernet MAC address from CFE NVRAM (ETH0_HWADDR)"
++	depends on NET
++	select GENERIC_NET_UTILS
++	default y
++	help
++	  Read the board's factory Ethernet MAC address from Broadcom CFE's
++	  ETH0_HWADDR environment variable during early boot and populate
++	  the Device Tree "local-mac-address" property on ethernet0 if no
++	  MAC address is already set in the DTB.
++
++	  If ETH0_HWADDR is missing or invalid, the Ethernet driver
++	  automatically falls back to generating a random MAC address.
++
+ endif
 --- a/arch/mips/bmips/setup.c
 +++ b/arch/mips/bmips/setup.c
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,10 @@
  
  #include <linux/init.h>
  #include <linux/bitops.h>
 +#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/hex.h>
++#include <linux/slab.h>
  #include <linux/memblock.h>
  #include <linux/ioport.h>
  #include <linux/kernel.h>
-@@ -126,6 +127,98 @@
+@@ -126,6 +130,98 @@
  	bcm63xx_fixup_cpu1();
  }
  
@@ -128,7 +150,7 @@
  static const struct bmips_quirk bmips_quirk_list[] = {
  	{ "brcm,bcm3368",		&bcm6358_quirks			},
  	{ "brcm,bcm3384-viper",		&bcm3384_viper_quirks		},
-@@ -136,17 +229,24 @@
+@@ -136,17 +232,43 @@
  	{ "brcm,bcm6368",		&bcm6368_quirks			},
  	{ "brcm,bcm63168",		&bcm6368_quirks			},
  	{ "brcm,bcm63268",		&bcm6368_quirks			},
@@ -136,6 +158,11 @@
  	{ },
  };
  
++#ifdef CONFIG_BMIPS_CFE_ETH_MAC
++static u8 cfe_eth0_mac[ETH_ALEN] __initdata;
++static bool cfe_eth0_mac_valid __initdata;
++#endif
++
  static void __init bmips_init_cfe(void)
  {
 +	char cfe_buf[COMMAND_LINE_SIZE];
@@ -150,9 +177,83 @@
 +	if (cfe_getenv("BOOT_FLAGS", cfe_buf, sizeof(cfe_buf)) == 0 &&
 +	    cfe_buf[0] && strcmp(cfe_buf, "single") != 0)
 +		strscpy(arcs_cmdline, cfe_buf, COMMAND_LINE_SIZE);
++
++#ifdef CONFIG_BMIPS_CFE_ETH_MAC
++	if (cfe_getenv("ETH0_HWADDR", cfe_buf, sizeof(cfe_buf)) == 0 && cfe_buf[0]) {
++		char *p;
++
++		for (p = cfe_buf; *p; p++) {
++			if (*p == '-')
++				*p = ':';
++		}
++		if (mac_pton(cfe_buf, cfe_eth0_mac) &&
++		    is_valid_ether_addr(cfe_eth0_mac))
++			cfe_eth0_mac_valid = true;
++	}
++#endif
  }
  
  void __init prom_init(void)
+@@ -244,9 +366,59 @@
+ 	of_node_put(np);
+ }
+ 
++#ifdef CONFIG_BMIPS_CFE_ETH_MAC
++static void __init bmips_apply_cfe_eth_mac(void)
++{
++	struct device_node *np;
++	struct property *prop;
++	u8 *mac;
++
++	np = of_find_node_by_path("ethernet0");
++	if (!np)
++		return;
++
++	if (of_property_present(np, "mac-address") ||
++	    of_property_present(np, "local-mac-address")) {
++		of_node_put(np);
++		return;
++	}
++
++	if (!cfe_eth0_mac_valid) {
++		pr_info("bmips: CFE ETH0_HWADDR missing/invalid; ethernet0 will use random MAC\n");
++		of_node_put(np);
++		return;
++	}
++
++	prop = kzalloc(sizeof(*prop), GFP_KERNEL);
++	mac = kmemdup(cfe_eth0_mac, ETH_ALEN, GFP_KERNEL);
++	if (!prop || !mac) {
++		kfree(prop);
++		kfree(mac);
++		of_node_put(np);
++		return;
++	}
++
++	prop->name = "local-mac-address";
++	prop->length = ETH_ALEN;
++	prop->value = mac;
++
++	if (of_add_property(np, prop) == 0) {
++		pr_info("bmips: ethernet0 using factory MAC %pM from CFE\n", mac);
++	} else {
++		kfree(prop);
++		kfree(mac);
++	}
++
++	of_node_put(np);
++}
++#else
++static inline void bmips_apply_cfe_eth_mac(void) { }
++#endif
++
+ static int __init plat_dev_init(void)
+ {
+ 	of_clk_init(NULL);
++	bmips_apply_cfe_eth_mac();
+ 	return 0;
+ }
+ 
 --- a/arch/mips/boot/dts/brcm/Makefile
 +++ b/arch/mips/boot/dts/brcm/Makefile
 @@ -10,6 +10,7 @@
