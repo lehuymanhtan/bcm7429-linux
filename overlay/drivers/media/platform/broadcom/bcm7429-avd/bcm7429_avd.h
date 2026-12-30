@@ -40,6 +40,7 @@
 #define AVD_DEFAULT_SRC_SIZE		(1024U * 1024U)
 #define AVD_MAX_SRC_SIZE		(2U * 1024U * 1024U)
 #define AVD_MIN_CAPTURE_BUFS		4U
+#define AVD_MAX_CAPTURE_BUFS		20U
 
 /* Minimum required avd_mem carveout size (64 MB @ 0x0c000000) */
 #define AVD_MIN_MEM_SIZE		0x03400000U

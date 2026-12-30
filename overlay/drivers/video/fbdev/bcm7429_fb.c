@@ -27,6 +27,7 @@
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -1778,6 +1779,441 @@ static int bcm7429_fb_blit_batch_ioctl(struct bcm7429_fb_par *par,
 	return ret;
 }
 
+/* M2MC YCbCr (limited range) -> XRGB8888 CSC matrices (12 regs, Q2.10, 14-bit signed) */
+static const u32 bcm7429_m2mc_csc_bt601[12] = {
+	0x04a80000U, 0x06620000U, 0x00003212U,
+	0x04a83e6fU, 0x3cc00000U, 0x00000878U,
+	0x04a80812U, 0x00000000U, 0x00002eb2U,
+	0x00000000U, 0x00000400U, 0x00000000U,
+};
+
+static const u32 bcm7429_m2mc_csc_bt709[12] = {
+	0x04a80000U, 0x072c0000U, 0x0000307eU,
+	0x04a83f26U, 0x3dde0000U, 0x000004ceU,
+	0x04a80873U, 0x00000000U, 0x00002df0U,
+	0x00000000U, 0x00000400U, 0x00000000U,
+};
+
+static void bcm7429_m2mc_pick_filter(u32 src_len, u32 dst_len, u32 out[4])
+{
+	u32 ratio = src_len / dst_len;
+
+	if (ratio < 2U) {
+		out[0] = 0x00000000U;
+		out[1] = 0x00000400U;
+		out[2] = 0x00000000U;
+		out[3] = 0x00000200U;
+	} else if (ratio < 4U) {
+		out[0] = 0x00000154U;
+		out[1] = 0x00000158U;
+		out[2] = 0x000000acU;
+		out[3] = 0x00000154U;
+	} else if (ratio == 4U) {
+		out[0] = 0x00cc00ccU;
+		out[1] = 0x000000d0U;
+		out[2] = 0x006800ccU;
+		out[3] = 0x000000ccU;
+	} else {
+		out[0] = 0x00cc00ccU;
+		out[1] = 0x000000d0U;
+		out[2] = 0x00a800acU;
+		out[3] = 0x000000acU;
+	}
+}
+
+/*
+ * M2MC horizontal striping solver (128-pixel line buffer, verified from
+ * libnexus.so BGRC_Packet_SetRestoreState+0x704).
+ */
+static void bcm7429_m2mc_solve_stripes(u32 src_w, u32 dst_w, u32 h_step,
+				       u32 *out_ovl, u32 *out_sw_p,
+				       u32 *in_sw_p, u32 *num_stripes_p)
+{
+	u32 phase_abs, base_ovl, ovl, out_sw, in_sw;
+	u32 src_q16, max_rem_dst, ovl_q16;
+
+	if (src_w <= 128U || dst_w <= 128U) {
+		*out_ovl = 0U;
+		*out_sw_p = 0U;
+		*in_sw_p = 0U;
+		*num_stripes_p = 1U;
+		return;
+	}
+
+	if (h_step >= 0x00100000U)
+		phase_abs = (h_step - 0x00100000U) >> 1;
+	else
+		phase_abs = (0x00100000U - h_step) >> 1;
+
+	if (h_step <= 0x00200000U)
+		base_ovl = 4U;
+	else if (h_step <= 0x00400000U)
+		base_ovl = 3U;
+	else if (h_step <= 0x00600000U)
+		base_ovl = 2U;
+	else
+		base_ovl = 1U;
+
+	ovl = base_ovl + (phase_abs >> 20);
+	out_sw = (ovl * 2U < 128U) ? (128U - 2U * ovl) : 2U;
+	if (src_w < dst_w)
+		out_sw = (u32)div_u64((u64)out_sw << 20, h_step);
+	out_sw &= ~1U;
+
+	src_q16 = src_w << 16;
+	ovl_q16 = ovl << 16;
+	max_rem_dst = 0x00400000U / h_step;
+
+	while (out_sw >= 3U) {
+		u32 n_in, n_out, rem_dst, rem_in, lim_dst;
+
+		in_sw = (u32)(((u64)out_sw * h_step) >> 4);
+		if (!in_sw)
+			break;
+
+		n_in = (src_q16 - 1U + in_sw) / in_sw;
+		n_out = (dst_w - 1U + out_sw) / out_sw;
+		if (n_in != n_out) {
+			out_sw -= 2U;
+			continue;
+		}
+
+		rem_dst = dst_w % out_sw;
+		lim_dst = out_sw - max_rem_dst - 1U;
+		if (rem_dst < 4U || rem_dst >= lim_dst) {
+			out_sw -= 2U;
+			continue;
+		}
+
+		rem_in = src_q16 % in_sw;
+		if (rem_in != 0U && rem_in < ovl_q16) {
+			out_sw -= 2U;
+			continue;
+		}
+
+		break;
+	}
+
+	in_sw = (u32)(((u64)out_sw * h_step) >> 4);
+	*out_ovl = ovl;
+	*out_sw_p = out_sw;
+	*in_sw_p = in_sw;
+	*num_stripes_p = out_sw ? ((dst_w - 1U + out_sw) / out_sw) : 1U;
+}
+
+static int bcm7429_fb_yuv_blit_ioctl(struct bcm7429_fb_par *par,
+				     const struct bcm7429_fb_yuv_blit *req)
+{
+	bool is_nv, is_422, use_709;
+	u32 src_x, src_y, src_w, src_h;
+	u32 dst_x, dst_y, dst_w, dst_h;
+	u32 y_pa = 0, uv_pa = 0, dst_pa = 0;
+	u32 h_step, v_step, ovl, out_sw, in_sw, num_stripes;
+	s32 h_init_phase_s, v_init_phase_s;
+	u32 h_filt[4], v_filt[4];
+	const u32 *csc;
+	struct bcm7429_m2mc_state *st0;
+	unsigned int i, pkt_count;
+	int ret;
+
+	if (!bcm7429_m2mc_ready())
+		return -ENODEV;
+	if (req->flags)
+		return -EINVAL;
+	if (req->csc > BCM7429_CSC_BT601)
+		return -EINVAL;
+	if (req->dst_fmt != BCM7429_PIXFMT_XRGB8888 &&
+	    req->dst_fmt != BCM7429_PIXFMT_ARGB8888)
+		return -EINVAL;
+
+	is_nv = (req->src_fmt == BCM7429_PIXFMT_NV12 ||
+		 req->src_fmt == BCM7429_PIXFMT_NV21);
+	is_422 = (req->src_fmt == BCM7429_PIXFMT_YUYV ||
+		  req->src_fmt == BCM7429_PIXFMT_UYVY);
+	if (!is_nv && !is_422)
+		return -EINVAL;
+
+	/* Round source crop rect to subsampling alignment (4:2:0 or 4:2:2) */
+	src_x = req->src_x & ~1U;
+	src_w = req->src_w & ~1U;
+	src_y = is_nv ? (req->src_y & ~1U) : req->src_y;
+	src_h = is_nv ? (req->src_h & ~1U) : req->src_h;
+	dst_x = req->dst_x;
+	dst_y = req->dst_y;
+	dst_w = req->dst_w;
+	dst_h = req->dst_h;
+
+	if (src_w < 2U || src_h < 2U || dst_w < 2U || dst_h < 2U)
+		return -EINVAL;
+
+	if (is_nv) {
+		ret = bcm7429_fb_validate_surf(par, req->y_offset, req->y_pitch,
+					       1U, src_x, src_y, src_w, src_h,
+					       &y_pa, NULL, NULL);
+		if (ret)
+			return ret;
+		ret = bcm7429_fb_validate_surf(par, req->uv_offset, req->uv_pitch,
+					       2U, src_x >> 1, src_y >> 1,
+					       src_w >> 1, src_h >> 1,
+					       &uv_pa, NULL, NULL);
+		if (ret)
+			return ret;
+	} else {
+		ret = bcm7429_fb_validate_surf(par, req->y_offset, req->y_pitch,
+					       2U, src_x, src_y, src_w, src_h,
+					       &y_pa, NULL, NULL);
+		if (ret)
+			return ret;
+	}
+
+	ret = bcm7429_fb_validate_surf(par, req->dst_offset, req->dst_pitch,
+				       4U, dst_x, dst_y, dst_w, dst_h,
+				       &dst_pa, NULL, NULL);
+	if (ret)
+		return ret;
+
+	h_step = (u32)clamp_t(u64, div_u64((u64)src_w << 20, dst_w),
+			      1ULL, 0x00f00000ULL);
+	v_step = (u32)clamp_t(u64, div_u64((u64)src_h << 20, dst_h),
+			      1ULL, 0x00f00000ULL);
+	h_init_phase_s = (s32)(h_step - 0x00100000U) >> 1;
+	v_init_phase_s = (s32)(v_step - 0x00100000U) >> 1;
+
+	bcm7429_m2mc_solve_stripes(src_w, dst_w, h_step,
+				   &ovl, &out_sw, &in_sw, &num_stripes);
+
+	if (is_422 && num_stripes > BCM7429_M2MC_MAX_BATCH)
+		return -EINVAL;
+
+	if (req->csc == BCM7429_CSC_BT709)
+		use_709 = true;
+	else if (req->csc == BCM7429_CSC_BT601)
+		use_709 = false;
+	else
+		use_709 = (src_w >= 1280U || src_h >= 720U);
+	csc = use_709 ? bcm7429_m2mc_csc_bt709 : bcm7429_m2mc_csc_bt601;
+
+	bcm7429_m2mc_pick_filter(src_w, dst_w, h_filt);
+	bcm7429_m2mc_pick_filter(src_h, dst_h, v_filt);
+
+	WRITE_ONCE(par->explicit_flush, true);
+
+	mutex_lock(&par->blit_lock);
+	if (!par->m2mc_pkts) {
+		par->m2mc_pkts = kcalloc(BCM7429_M2MC_MAX_BATCH,
+					 sizeof(*par->m2mc_pkts), GFP_KERNEL);
+		if (!par->m2mc_pkts) {
+			mutex_unlock(&par->blit_lock);
+			return -ENOMEM;
+		}
+	}
+
+	/* Build shared packet fields in slot 0 */
+	st0 = &par->m2mc_pkts[0];
+	bcm7429_m2mc_state_init(st0);
+
+	st0->src_feeder_enable = 1U;
+	st0->src_addr_0 = y_pa;
+	st0->src_stride_0 = req->y_pitch;
+	st0->src_w_alpha = 0x00ff00ffU;
+	st0->src_const_color = 0xff000000U;
+
+	if (is_nv) {
+		st0->src_addr_1 = uv_pa;
+		st0->src_stride_1 = req->uv_pitch;
+		st0->src_fmt_def1 = 0x00070800U;
+		st0->src_fmt_def2 = 0U;
+		st0->src_fmt_def3 = 0x00211600U;
+		st0->src1_fmt_def1 = 0x00070088U;
+		st0->src1_fmt_def2 = (req->src_fmt == BCM7429_PIXFMT_NV12) ?
+				     0x00000008U : 0x00000800U;
+		st0->src1_fmt_def3 = 0x00211800U;
+	} else {
+		st0->src_addr_1 = 0U;
+		st0->src_stride_1 = 0U;
+		st0->src_fmt_def1 = 0x00048888U;
+		st0->src_fmt_def2 = (req->src_fmt == BCM7429_PIXFMT_YUYV) ?
+				    0x00100818U : 0x08180010U;
+		st0->src_fmt_def3 = 0x00210000U;
+		st0->src1_fmt_def1 = 0U;
+		st0->src1_fmt_def2 = 0U;
+		st0->src1_fmt_def3 = 0x00211e00U;
+	}
+
+	st0->out_feeder_enable = 1U;
+	st0->out_addr_0 = dst_pa;
+	st0->out_stride_0 = req->dst_pitch;
+	st0->out_fmt_def1 = 0x00008888U;
+	st0->out_fmt_def2 = 0x18100800U;
+	st0->out_fmt_def3 = (req->dst_fmt == BCM7429_PIXFMT_XRGB8888) ?
+			    0x00001000U : 0U;
+
+	/* Enable scaler (bit 31), CSC matrix (bit 22), and normal blit (bit 14) */
+	st0->blit_header = 0x80404000U;
+	st0->blit_stripe_hw_0 = 0U;
+	st0->blit_stripe_hw_1 = 0U;
+
+	memcpy(&st0->filter[0],  h_filt, sizeof(h_filt));
+	memcpy(&st0->filter[4],  h_filt, sizeof(h_filt));
+	memcpy(&st0->filter[8],  v_filt, sizeof(v_filt));
+	memcpy(&st0->filter[12], v_filt, sizeof(v_filt));
+	memcpy(st0->cmatrix, csc, sizeof(st0->cmatrix));
+
+	if (is_nv) {
+		/*
+		 * Dual-plane linear NV12/NV21: single packet with HW striping.
+		 * Verified in libnexus.so (0x39382c + 0x38f2f4) to handle all
+		 * valid v_step <= 0x00f00000U (including >4x downscale) in HW.
+		 */
+		u32 h1_step = h_step >> 1;
+		u32 v1_step = v_step >> 1;
+		s32 h1_init_phase_s = (s32)(h1_step - 0x00080000U) >> 1;
+		s32 v1_init_phase_s = (s32)(v1_step - 0x00100000U) >> 1;
+		u32 ovl1;
+
+		if (h1_step < 0x00100000U) {
+			ovl1 = (((0x00100000U - h1_step) >> 1) >> 20) + 4U;
+		} else {
+			u32 p1 = ((h1_step - 0x00100000U) >> 1) >> 20;
+			u32 b1;
+
+			if (h1_step <= 0x00200000U)
+				b1 = 4U;
+			else if (h1_step <= 0x00400000U)
+				b1 = 3U;
+			else if (h1_step <= 0x00600000U)
+				b1 = 2U;
+			else
+				b1 = 1U;
+			ovl1 = p1 + b1;
+		}
+
+		st0->blit_src_tl = (src_y << 16) | src_x;
+		st0->blit_src_sz = (src_w << 16) | src_h;
+		st0->blit_src_tl_1 = ((src_y >> 1) << 16) | (src_x >> 1);
+		st0->blit_src_sz_1 = ((src_w >> 1) << 16) | (src_h >> 1);
+		st0->blit_dst_tl = (dst_y << 16) | dst_x;
+		st0->blit_dst_sz = (dst_w << 16) | dst_h;
+		st0->blit_out_tl = st0->blit_dst_tl;
+		st0->blit_out_sz = st0->blit_dst_sz;
+
+		st0->blit_in_stripe_w = in_sw;
+		st0->blit_in_stripe_w_1 = in_sw >> 1;
+		st0->blit_out_stripe_w = out_sw;
+		st0->blit_stripe_ovl = ovl;
+		st0->blit_stripe_ovl_1 = ovl1;
+		st0->blit_ctrl = (num_stripes >= 2U) ?
+				 M2MC_BLIT_CTRL_STRIPE_EN : 0U;
+
+		st0->scaler_ctrl = (src_w >= dst_w) ? 0x16U : 0x14U;
+		st0->h_init_phase = (u32)h_init_phase_s & 0x00ffffffU;
+		st0->h_step = h_step & 0x00ffffffU;
+		st0->h1_init_phase = (u32)h1_init_phase_s & 0x00ffffffU;
+		st0->h1_step = h1_step & 0x00ffffffU;
+		st0->v_init_phase = (u32)v_init_phase_s & 0x00ffffffU;
+		st0->v_step = v_step & 0x00ffffffU;
+		st0->v1_init_phase = (u32)v1_init_phase_s & 0x00ffffffU;
+		st0->v1_step = v1_step & 0x00ffffffU;
+
+		pkt_count = 1U;
+	} else {
+		/*
+		 * Packed 4:2:2 YUYV/UYVY: software multi-striping across
+		 * chained M2MC packets (libnexus.so 0x38f774).
+		 */
+		for (i = 1U; i < num_stripes; i++)
+			par->m2mc_pkts[i] = *st0;
+
+		for (i = 0U; i < num_stripes; i++) {
+			struct bcm7429_m2mc_state *st = &par->m2mc_pkts[i];
+			u32 sx, sw_p, ox, ow_p;
+			s32 phase_p;
+
+			if (num_stripes < 2U) {
+				sx = src_x;
+				sw_p = src_w;
+				ox = dst_x;
+				ow_p = dst_w;
+				phase_p = h_init_phase_s;
+			} else {
+				u32 left_trim = 0U;
+
+				if (i == 0U) {
+					sx = src_x;
+					ox = dst_x;
+					phase_p = h_init_phase_s;
+				} else {
+					u64 in_off_q16 = (u64)i * in_sw;
+					s64 pos_q16 = (s64)in_off_q16 +
+						      ((s64)h_init_phase_s >> 4);
+					s32 sx_s = (s32)src_x +
+						   (s32)(pos_q16 >> 16) - 3;
+					u32 frac_q20 = (u32)((in_off_q16 << 4) +
+							     (u64)(s64)h_init_phase_s) &
+						       0x000fffffU;
+
+					phase_p = (s32)(frac_q20 + 0x00300000U);
+					if (sx_s < (s32)src_x) {
+						left_trim = (u32)((s32)src_x - sx_s);
+						sx = src_x;
+						phase_p -= (s32)(left_trim << 20);
+					} else {
+						sx = (u32)sx_s;
+					}
+					ox = dst_x + i * out_sw;
+				}
+
+				if (i + 1U < num_stripes) {
+					ow_p = out_sw;
+					sw_p = (in_sw >> 16) +
+					       ((i == 0U) ? 3U : 6U);
+					if (left_trim < sw_p)
+						sw_p -= left_trim;
+				} else {
+					ow_p = dst_w - i * out_sw;
+					sw_p = (sx < src_x + src_w) ?
+					       ((src_x + src_w) - sx) : 2U;
+				}
+
+				if (sx & 1U) {
+					sx -= 1U;
+					phase_p += 0x00100000;
+					sw_p += 1U;
+				}
+
+				if (sx + sw_p > src_x + src_w)
+					sw_p = (src_x + src_w) - sx;
+			}
+
+			st->blit_src_tl = (src_y << 16) | sx;
+			st->blit_src_sz = (sw_p << 16) | src_h;
+			st->blit_src_tl_1 = st->blit_src_tl;
+			st->blit_src_sz_1 = st->blit_src_sz;
+			st->blit_dst_tl = (dst_y << 16) | ox;
+			st->blit_dst_sz = (ow_p << 16) | dst_h;
+			st->blit_out_tl = st->blit_dst_tl;
+			st->blit_out_sz = st->blit_dst_sz;
+			st->blit_ctrl = 0U;
+
+			st->scaler_ctrl = (sw_p >= ow_p) ? 0x16U : 0x14U;
+			st->h_init_phase = (u32)phase_p & 0x00ffffffU;
+			st->h_step = h_step & 0x00ffffffU;
+			st->h1_init_phase = st->h_init_phase;
+			st->h1_step = st->h_step;
+			st->v_init_phase = (u32)v_init_phase_s & 0x00ffffffU;
+			st->v_step = v_step & 0x00ffffffU;
+			st->v1_init_phase = st->v_init_phase;
+			st->v1_step = st->v_step;
+		}
+
+		pkt_count = num_stripes;
+	}
+
+	ret = bcm7429_m2mc_submit_packets(par->m2mc_pkts, pkt_count);
+	mutex_unlock(&par->blit_lock);
+	return ret;
+}
+
 static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 			    unsigned long arg)
 {
@@ -1960,7 +2396,8 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 		if (bcm7429_m2mc_ready())
 			caps.caps |= BCM7429_FB_CAP_M2MC |
 				     BCM7429_FB_CAP_COMPOSITE |
-				     BCM7429_FB_CAP_SOLID_MASK_A8;
+				     BCM7429_FB_CAP_SOLID_MASK_A8 |
+				     BCM7429_FB_CAP_YUV_BLIT;
 		if (par->map_mode == BCM7429_MAP_CACHED)
 			caps.caps |= BCM7429_FB_CAP_CACHED_VRAM;
 		caps.vram_size = (u32)par->vram_size;
@@ -1971,6 +2408,13 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 		if (copy_to_user(argp, &caps, sizeof(caps)))
 			return -EFAULT;
 		return 0;
+	}
+	case BCM7429_FB_YUV_BLIT: {
+		struct bcm7429_fb_yuv_blit req;
+
+		if (copy_from_user(&req, argp, sizeof(req)))
+			return -EFAULT;
+		return bcm7429_fb_yuv_blit_ioctl(par, &req);
 	}
 	default:
 		return -ENOTTY;

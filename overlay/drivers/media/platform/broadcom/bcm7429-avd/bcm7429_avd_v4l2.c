@@ -561,7 +561,7 @@ static int bcm7429_avd_queue_setup(struct vb2_queue *vq,
 	} else {
 		expected_sz = ctx->cap_fmt.plane_fmt[0].sizeimage;
 		*nbuffers = clamp_t(unsigned int, *nbuffers,
-				    AVD_MIN_CAPTURE_BUFS, 8U);
+				    AVD_MIN_CAPTURE_BUFS, AVD_MAX_CAPTURE_BUFS);
 	}
 
 	if (*nplanes) {
@@ -704,6 +704,7 @@ static void bcm7429_avd_stop_streaming(struct vb2_queue *q)
 			ctx->frames_in_flight = 0;
 			ctx->ts_fifo_rd = 0;
 			ctx->ts_fifo_wr = 0;
+			memset(ctx->ts_ring, 0, sizeof(ctx->ts_ring));
 
 			if (!vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m_ctx))) {
 				bcm7429_avd_hw_close_channel(dev);
