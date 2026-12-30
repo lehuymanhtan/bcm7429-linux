@@ -4,11 +4,14 @@
  * for Broadcom BCM7429B0 STB (CK/CH2 HDMI PHY lane swap).
  *
  * Features:
- *   - Explicit MIPS32 BMIPS5000 Write-Combining (CCA = 7,
- *     _CACHE_UNCACHED_ACCELERATED) for both kernel screen_base (bypassing the
- *     low-512MB CKSEG1 shortcut in arch/mips/mm/ioremap.c and the unset
- *     cpu_data[].writecombine in cpu_probe_broadcom()) and userspace /dev/fb0
- *     mmap() (bypassing pgprot_framebuffer() -> pgprot_noncached()).
+ *   - High-speed cached VRAM mapping (MIPS32 CCA = 3,
+ *     _CACHE_CACHABLE_NONCOHERENT, ~800 MB/s) paired with explicit BMIPS5000
+ *     inclusive-L2 (ZSCM, 128 B lines) cache writebacks via dma_cache_wback_inv
+ *     on every fbcon draw op, fb_write, fb_sync, pan/flip, and optional
+ *     periodic writeback for single-buffered mmap users (e.g. Xorg fbdev).
+ *     (Live BMIPS5000 silicon probing confirmed CCAs 0/1/3/7 are all L1+L2
+ *     write-back cached and only CCA = 2 is uncached; wmb()/sync alone does
+ *     not evict dirty L2 lines to DRAM.)
  *   - Native GFD_0 packed YUYV / UYVY (YCbCr 4:2:2, 16 bpp) and hardware
  *     USCL/VSCL upscaling/downscaling with tear-free ping-pong RDC RUL swap
  *     and zero HDMI resync.
@@ -30,8 +33,11 @@
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #ifdef CONFIG_MIPS
+#include <asm/addrspace.h>
+#include <asm/cacheflush.h>
 #include <asm/pgtable-bits.h>
 #endif
 
@@ -56,18 +62,26 @@
 
 #define PSEUDO_PALETTE_SIZE		16
 
+/* BMIPS5000 inclusive L2 (ZSCM): 256 KB total, 128-byte cache lines */
+#define BCM7429_SCACHE_LINE_SZ		128UL
+#define BCM7429_SCACHE_FULL_THRESH	(256UL * 1024UL)
+
 enum bcm7429_map_mode {
 	BCM7429_MAP_UC = 0,	/* MIPS CCA = 2 (_CACHE_UNCACHED) */
-	BCM7429_MAP_WC = 1,	/* MIPS CCA = 7 (_CACHE_UNCACHED_ACCELERATED) */
+	BCM7429_MAP_CACHED = 1,	/* MIPS CCA = 3 (_CACHE_CACHABLE_NONCOHERENT) + L2 flush */
 };
 
 static char *mode_option = "1080p";
 module_param_named(mode, mode_option, charp, 0444);
 MODULE_PARM_DESC(mode, "Initial HDMI video mode: '1080p' (default) or '720p'");
 
-static char *map_mode_opt = "wc";
+static char *map_mode_opt = "cached";
 module_param_named(map_mode, map_mode_opt, charp, 0444);
-MODULE_PARM_DESC(map_mode, "VRAM mapping mode: 'wc' (CCA=7, default) or 'uc' (CCA=2 fallback)");
+MODULE_PARM_DESC(map_mode, "VRAM mapping mode: 'cached'/'wc' (CCA=3+L2 flush, default) or 'uc' (CCA=2)");
+
+static unsigned int mmap_flush_hz = 60;
+module_param(mmap_flush_hz, uint, 0644);
+MODULE_PARM_DESC(mmap_flush_hz, "Periodic L2 flush rate (Hz, 0..60) for single-buffered mmap users (default 60)");
 
 struct bcm7429_fb_par {
 	void __iomem *mmio;
@@ -83,13 +97,16 @@ struct bcm7429_fb_par {
 	int src_start_rul_idx;		/* Index into active slot (dwords) */
 
 	bool is_1080p;
-	int map_mode;			/* BCM7429_MAP_WC or BCM7429_MAP_UC */
+	int map_mode;			/* BCM7429_MAP_CACHED or BCM7429_MAP_UC */
 	u32 max_linebuf_w;		/* Read from GFD_0_HW_CONFIGURATION (1280) */
 	bool has_vscl;
 
 	bool video_active;
 	bool mfd0_active;
+	bool mmap_active;		/* Userspace has mmap()'d /dev/fb0 */
+	bool explicit_flip;		/* Userspace uses PAN_DISPLAY / FLIP_BUFFER */
 	int fb_openers;			/* Userspace open count (user != 0) */
+	struct delayed_work mmap_flush_work;
 	struct bcm7429_fb_video_cfg active_cfg;
 	struct bcm7429_fb_mfd0_cfg active_mfd0;
 	u32 pseudo_palette[PSEUDO_PALETTE_SIZE];
@@ -129,8 +146,8 @@ static inline phys_addr_t bcm7429_rul_slot_pa(struct bcm7429_fb_par *par, int sl
 static inline unsigned long bcm7429_cache_attr(int mode)
 {
 #ifdef CONFIG_MIPS
-	if (mode == BCM7429_MAP_WC)
-		return _CACHE_UNCACHED_ACCELERATED; /* CCA = 7 */
+	if (mode == BCM7429_MAP_CACHED)
+		return _CACHE_CACHABLE_NONCOHERENT; /* CCA = 3 (matches KSEG0) */
 	return _CACHE_UNCACHED;                     /* CCA = 2 */
 #else
 	return 0;
@@ -145,9 +162,115 @@ static inline pgprot_t bcm7429_pgprot_for_mode(pgprot_t prot, int mode)
 	val |= bcm7429_cache_attr(mode);
 	return __pgprot(val);
 #else
-	return (mode == BCM7429_MAP_WC) ? pgprot_writecombine(prot) :
-					  pgprot_noncached(prot);
+	return (mode == BCM7429_MAP_CACHED) ? pgprot_writecombine(prot) :
+					      pgprot_noncached(prot);
 #endif
+}
+
+/*
+ * Write back dirty L1+L2 (BMIPS5000 inclusive ZSCM) cache lines in VRAM so
+ * GFD_0 DMA scanout immediately observes CPU writes.
+ */
+static void bcm7429_fb_flush_range(struct bcm7429_fb_par *par,
+				   unsigned long off, unsigned long len)
+{
+	unsigned long start, end;
+
+	if (par->map_mode == BCM7429_MAP_UC) {
+		wmb();
+		return;
+	}
+	if (!len || off >= par->vram_size)
+		return;
+	if (len > par->vram_size - off)
+		len = par->vram_size - off;
+
+#ifdef CONFIG_MIPS
+	start = off & ~(BCM7429_SCACHE_LINE_SZ - 1UL);
+	end = min_t(unsigned long, ALIGN(off + len, BCM7429_SCACHE_LINE_SZ),
+		    par->vram_size);
+	if (end > start)
+		dma_cache_wback_inv((unsigned long)CKSEG0ADDR(par->fb_phys + start),
+				    end - start);
+#else
+	wmb();
+#endif
+}
+
+static void bcm7429_fb_flush_rect(struct fb_info *info, u32 dx, u32 dy,
+				  u32 width, u32 height)
+{
+	struct bcm7429_fb_par *par = info->par;
+	u32 bpp = info->var.bits_per_pixel >> 3;
+	u32 pitch = info->fix.line_length;
+	unsigned long row_bytes;
+	u32 y;
+
+	if (par->map_mode == BCM7429_MAP_UC) {
+		wmb();
+		return;
+	}
+	if (!bpp || !pitch || !width || !height)
+		return;
+
+	row_bytes = (unsigned long)width * bpp;
+
+	/* Large update (e.g. full-screen scroll/clear): single L2 blast */
+	if ((unsigned long)height * row_bytes >= BCM7429_SCACHE_FULL_THRESH) {
+		bcm7429_fb_flush_range(par, 0, par->vram_size);
+		return;
+	}
+
+	/* Full-width horizontal band: flush as one contiguous range */
+	if (row_bytes + (BCM7429_SCACHE_LINE_SZ * 2UL) >= pitch) {
+		unsigned long off = (unsigned long)dy * pitch;
+		unsigned long span = (unsigned long)height * pitch;
+
+		bcm7429_fb_flush_range(par, off, span);
+		return;
+	}
+
+	/* Small rect (glyph, cursor, logo): flush exact touched L2 lines */
+	for (y = 0; y < height; y++) {
+		unsigned long off = (unsigned long)(dy + y) * pitch +
+				    (unsigned long)dx * bpp;
+
+		bcm7429_fb_flush_range(par, off, row_bytes);
+	}
+}
+
+static void bcm7429_schedule_mmap_flush(struct bcm7429_fb_par *par)
+{
+	unsigned int hz = READ_ONCE(mmap_flush_hz);
+	unsigned long delay;
+
+	if (par->map_mode == BCM7429_MAP_UC || !hz)
+		return;
+	if (READ_ONCE(par->fb_openers) <= 0 || !READ_ONCE(par->mmap_active))
+		return;
+	if (READ_ONCE(par->video_active) || READ_ONCE(par->mfd0_active) ||
+	    READ_ONCE(par->explicit_flip))
+		return;
+
+	delay = max_t(unsigned long, 1UL,
+		      DIV_ROUND_UP(HZ, clamp_t(unsigned int, hz, 1U, 60U)));
+	schedule_delayed_work(&par->mmap_flush_work, delay);
+}
+
+static void bcm7429_mmap_flush_work_fn(struct work_struct *work)
+{
+	struct bcm7429_fb_par *par =
+		container_of(to_delayed_work(work), struct bcm7429_fb_par,
+			     mmap_flush_work);
+
+	if (READ_ONCE(par->fb_openers) <= 0 || !READ_ONCE(par->mmap_active))
+		return;
+	if (READ_ONCE(par->video_active) || READ_ONCE(par->mfd0_active) ||
+	    READ_ONCE(par->explicit_flip))
+		return;
+
+	bcm7429_fb_flush_range(par, 0, par->vram_size);
+	bcm7429_schedule_mmap_flush(par);
 }
 
 /*
@@ -880,8 +1003,14 @@ static int bcm7429_fb_release(struct fb_info *info, int user)
 		mutex_lock(&par->mode_lock);
 		if (par->fb_openers > 0)
 			par->fb_openers--;
-		if (par->fb_openers == 0 && (par->video_active || par->mfd0_active))
-			bcm7429_restore_console_locked(info);
+		if (par->fb_openers == 0) {
+			WRITE_ONCE(par->mmap_active, false);
+			WRITE_ONCE(par->explicit_flip, false);
+			cancel_delayed_work_sync(&par->mmap_flush_work);
+			bcm7429_fb_flush_range(par, 0, par->vram_size);
+			if (par->video_active || par->mfd0_active)
+				bcm7429_restore_console_locked(info);
+		}
 		mutex_unlock(&par->mode_lock);
 	}
 	return 0;
@@ -893,20 +1022,24 @@ static int bcm7429_fb_mmap(struct fb_info *info, struct vm_area_struct *vma)
 	unsigned long start = par->fb_phys;
 	unsigned long len = par->vram_size;
 	unsigned long pages = PAGE_ALIGN(len) >> PAGE_SHIFT;
+	int ret;
 
 	if (vma->vm_pgoff >= pages)
 		return -EINVAL;
 
 	/*
-	 * Explicit CCA=7 (_CACHE_UNCACHED_ACCELERATED) on BMIPS5000:
-	 * arch/mips/include/asm/video.h forces pgprot_noncached() (CCA=2) in
-	 * fb_io_mmap(), and arch/mips/kernel/cpu-probe.c leaves
-	 * cpu_data[].writecombine = _CACHE_UNCACHED in cpu_probe_broadcom().
+	 * Map VRAM with CCA=3 (_CACHE_CACHABLE_NONCOHERENT, matching KSEG0)
+	 * in cached mode or CCA=2 (_CACHE_UNCACHED) when map_mode=uc.
 	 */
 	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
 	vma->vm_page_prot = bcm7429_pgprot_for_mode(vma->vm_page_prot, par->map_mode);
 
-	return vm_iomap_memory(vma, start, len);
+	ret = vm_iomap_memory(vma, start, len);
+	if (!ret && par->map_mode == BCM7429_MAP_CACHED) {
+		WRITE_ONCE(par->mmap_active, true);
+		bcm7429_schedule_mmap_flush(par);
+	}
+	return ret;
 }
 
 static int bcm7429_fb_setcolreg(unsigned int regno, unsigned int red,
@@ -1054,7 +1187,7 @@ static int bcm7429_fb_pan_display(struct fb_var_screeninfo *var,
 {
 	struct bcm7429_fb_par *par = info->par;
 	unsigned long flags;
-	u64 offset;
+	u64 offset, flush_len;
 	u32 pitch, bpp;
 	int ret = 0;
 
@@ -1063,8 +1196,9 @@ static int bcm7429_fb_pan_display(struct fb_var_screeninfo *var,
 		pitch = par->active_cfg.out_pitch;
 		bpp = bcm7429_pixfmt_bpp(par->active_cfg.pixfmt);
 		offset = (u64)var->yoffset * pitch + (u64)var->xoffset * bpp;
+		flush_len = par->active_cfg.out_buf_size;
 		if (offset >= par->vram_size ||
-		    par->active_cfg.out_buf_size > par->vram_size - offset) {
+		    flush_len > par->vram_size - offset) {
 			ret = -EINVAL;
 			goto out_unlock;
 		}
@@ -1076,12 +1210,16 @@ static int bcm7429_fb_pan_display(struct fb_var_screeninfo *var,
 			goto out_unlock;
 		}
 		offset = (u64)var->yoffset * pitch + (u64)var->xoffset * 4U;
+		flush_len = (u64)info->var.yres * pitch;
 		if (offset >= par->vram_size) {
 			ret = -EINVAL;
 			goto out_unlock;
 		}
 	}
 
+	WRITE_ONCE(par->explicit_flip, true);
+	bcm7429_fb_flush_range(par, (unsigned long)offset,
+			       (unsigned long)flush_len);
 	bcm7429_update_src_start_locked(par, (u32)par->fb_phys + (u32)offset);
 
 out_unlock:
@@ -1145,8 +1283,12 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 			else
 				offset = flip.buf_index * par->active_cfg.out_buf_size;
 		}
-		if (!ret)
+		if (!ret) {
+			WRITE_ONCE(par->explicit_flip, true);
+			bcm7429_fb_flush_range(par, offset,
+					       par->active_cfg.out_buf_size);
 			bcm7429_update_src_start_locked(par, (u32)par->fb_phys + offset);
+		}
 		spin_unlock_irqrestore(&par->rul_lock, flags);
 		return ret;
 	}
@@ -1223,39 +1365,58 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 }
 
 /*
- * Flush the BMIPS5000 CCA=7 write-combine buffer after fbcon draw ops so
- * small glyph/cursor writes are immediately visible to GFD_0 DMA scanout.
+ * Flush dirty L1+L2 (BMIPS5000 inclusive ZSCM) cache lines after fbcon draw
+ * ops and direct /dev/fb0 writes so GFD_0 DMA immediately scans them out.
  */
+static ssize_t bcm7429_fb_write(struct fb_info *info, const char __user *buf,
+				size_t count, loff_t *ppos)
+{
+	struct bcm7429_fb_par *par = info->par;
+	unsigned long start = *ppos;
+	ssize_t ret;
+
+	ret = fb_io_write(info, buf, count, ppos);
+	if (ret > 0)
+		bcm7429_fb_flush_range(par, start, (unsigned long)ret);
+	return ret;
+}
+
 static void bcm7429_fb_fillrect(struct fb_info *info,
 				const struct fb_fillrect *rect)
 {
 	cfb_fillrect(info, rect);
-	wmb();
+	bcm7429_fb_flush_rect(info, rect->dx, rect->dy,
+			      rect->width, rect->height);
 }
 
 static void bcm7429_fb_copyarea(struct fb_info *info,
 				const struct fb_copyarea *area)
 {
 	cfb_copyarea(info, area);
-	wmb();
+	bcm7429_fb_flush_rect(info, area->dx, area->dy,
+			      area->width, area->height);
 }
 
 static void bcm7429_fb_imageblit(struct fb_info *info,
 				 const struct fb_image *image)
 {
 	cfb_imageblit(info, image);
-	wmb();
+	bcm7429_fb_flush_rect(info, image->dx, image->dy,
+			      image->width, image->height);
 }
 
 static int bcm7429_fb_sync(struct fb_info *info)
 {
-	wmb();
+	struct bcm7429_fb_par *par = info->par;
+
+	bcm7429_fb_flush_range(par, 0, par->vram_size);
 	return 0;
 }
 
 static const struct fb_ops bcm7429_fb_ops = {
 	.owner		= THIS_MODULE,
-	__FB_DEFAULT_IOMEM_OPS_RDWR,
+	.fb_read	= fb_io_read,
+	.fb_write	= bcm7429_fb_write,
 	.fb_fillrect	= bcm7429_fb_fillrect,
 	.fb_copyarea	= bcm7429_fb_copyarea,
 	.fb_imageblit	= bcm7429_fb_imageblit,
@@ -1307,6 +1468,7 @@ static int bcm7429_fb_probe(struct platform_device *pdev)
 	par = info->par;
 	mutex_init(&par->mode_lock);
 	spin_lock_init(&par->rul_lock);
+	INIT_DELAYED_WORK(&par->mmap_flush_work, bcm7429_mmap_flush_work_fn);
 
 	par->fb_phys = mem_res.start;
 	par->fb_total_size = resource_size(&mem_res);
@@ -1314,7 +1476,15 @@ static int bcm7429_fb_probe(struct platform_device *pdev)
 	par->rul_phys = par->fb_phys + par->vram_size;
 	par->is_1080p = init_1080p;
 	par->map_mode = (map_mode_opt && !strcmp(map_mode_opt, "uc")) ?
-			BCM7429_MAP_UC : BCM7429_MAP_WC;
+			BCM7429_MAP_UC : BCM7429_MAP_CACHED;
+#ifdef CONFIG_MIPS
+	/* Cached mode uses CKSEG0ADDR() for L2 cache writeback (<512 MB PA) */
+	if (par->map_mode == BCM7429_MAP_CACHED &&
+	    par->fb_phys + par->vram_size > 0x20000000ULL) {
+		dev_warn(dev, "fb_mem above 512MB KSEG0, falling back to uncached\n");
+		par->map_mode = BCM7429_MAP_UC;
+	}
+#endif
 
 	par->mmio = devm_ioremap(dev, BCM7429_RBUS_BASE, BCM7429_RBUS_SIZE);
 	if (!par->mmio) {
@@ -1330,9 +1500,9 @@ static int bcm7429_fb_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * Call ioremap_prot() with explicit _CACHE_UNCACHED_ACCELERATED (CCA=7)
-	 * so arch/mips/mm/ioremap.c creates a TLB WC mapping instead of taking
-	 * the low-512MB CKSEG1ADDR() shortcut when writecombine == _CACHE_UNCACHED.
+	 * Call ioremap_prot() with explicit CCA=3 (_CACHE_CACHABLE_NONCOHERENT)
+	 * in cached mode (matching KSEG0 for coherent L2 writebacks) or CCA=2
+	 * (_CACHE_UNCACHED) when map_mode=uc.
 	 */
 	prot_cca = bcm7429_cache_attr(par->map_mode);
 	info->screen_base = ioremap_prot(par->fb_phys, par->vram_size, prot_cca);
@@ -1348,12 +1518,12 @@ static int bcm7429_fb_probe(struct platform_device *pdev)
 	}
 	info->screen_size = par->vram_size;
 
-	/* Initialize VRAM to opaque black (0xff000000) */
+	/* Initialize VRAM to opaque black (0xff000000) and commit to DRAM */
 	fb32 = (u32 __iomem *)info->screen_base;
 	pixels = par->vram_size / 4;
 	for (i = 0; i < pixels; i++)
 		__raw_writel(0xff000000U, &fb32[i]);
-	wmb();
+	bcm7429_fb_flush_range(par, 0, par->vram_size);
 
 	strscpy(info->fix.id, "bcm7429-fb", sizeof(info->fix.id));
 	info->fix.type = FB_TYPE_PACKED_PIXELS;
@@ -1383,7 +1553,7 @@ static int bcm7429_fb_probe(struct platform_device *pdev)
 		 info->node, info->var.xres, info->var.yres,
 		 info->var.xres_virtual, info->var.yres_virtual,
 		 (unsigned long long)par->fb_phys, info->screen_base,
-		 par->map_mode == BCM7429_MAP_WC ? "wc" : "uc",
+		 par->map_mode == BCM7429_MAP_CACHED ? "cached" : "uc",
 #ifdef CONFIG_MIPS
 		 (unsigned int)(bcm7429_cache_attr(par->map_mode) >> _CACHE_SHIFT),
 #else
@@ -1393,6 +1563,7 @@ static int bcm7429_fb_probe(struct platform_device *pdev)
 	return 0;
 
 err_unmap:
+	cancel_delayed_work_sync(&par->mmap_flush_work);
 	iounmap(info->screen_base);
 err_release:
 	framebuffer_release(info);
@@ -1404,6 +1575,10 @@ static void bcm7429_fb_remove(struct platform_device *pdev)
 	struct fb_info *info = platform_get_drvdata(pdev);
 
 	if (info) {
+		struct bcm7429_fb_par *par = info->par;
+
+		WRITE_ONCE(par->mmap_active, false);
+		cancel_delayed_work_sync(&par->mmap_flush_work);
 		unregister_framebuffer(info);
 		if (info->screen_base)
 			iounmap(info->screen_base);
