@@ -221,8 +221,8 @@ static void bcm7429_fb_flush_rect(struct fb_info *info, u32 dx, u32 dy,
 		return;
 	}
 
-	/* Full-width horizontal band: flush as one contiguous range */
-	if (row_bytes + (BCM7429_SCACHE_LINE_SZ * 2UL) >= pitch) {
+	/* Wide horizontal band: flush as one contiguous range */
+	if (row_bytes * 2UL >= pitch) {
 		unsigned long off = (unsigned long)dy * pitch;
 		unsigned long span = (unsigned long)height * pitch;
 
@@ -1217,9 +1217,11 @@ static int bcm7429_fb_pan_display(struct fb_var_screeninfo *var,
 		}
 	}
 
-	WRITE_ONCE(par->explicit_flip, true);
-	bcm7429_fb_flush_range(par, (unsigned long)offset,
-			       (unsigned long)flush_len);
+	if (READ_ONCE(par->mmap_active) || par->video_active) {
+		WRITE_ONCE(par->explicit_flip, true);
+		bcm7429_fb_flush_range(par, (unsigned long)offset,
+				       (unsigned long)flush_len);
+	}
 	bcm7429_update_src_start_locked(par, (u32)par->fb_phys + (u32)offset);
 
 out_unlock:
@@ -1367,6 +1369,13 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 /*
  * Flush dirty L1+L2 (BMIPS5000 inclusive ZSCM) cache lines after fbcon draw
  * ops and direct /dev/fb0 writes so GFD_0 DMA immediately scans them out.
+ *
+ * We use Linux's system-RAM fb helpers (sys_fillrect / sys_copyarea /
+ * sys_imageblit / fb_sys_{read,write}) rather than cfb_* / fb_io_* because on
+ * MIPS32 every fb_writel() / __raw_writel() inserts a hardware sync barrier
+ * (iobarrier_rw()), which drops 1080p console fill/redraw to ~11 MB/s (~760ms
+ * per screen). Our VRAM is normal cached DDR3 DRAM with explicit L2 flushes,
+ * so plain word stores run ~50x faster.
  */
 static ssize_t bcm7429_fb_write(struct fb_info *info, const char __user *buf,
 				size_t count, loff_t *ppos)
@@ -1375,7 +1384,7 @@ static ssize_t bcm7429_fb_write(struct fb_info *info, const char __user *buf,
 	unsigned long start = *ppos;
 	ssize_t ret;
 
-	ret = fb_io_write(info, buf, count, ppos);
+	ret = fb_sys_write(info, buf, count, ppos);
 	if (ret > 0)
 		bcm7429_fb_flush_range(par, start, (unsigned long)ret);
 	return ret;
@@ -1384,7 +1393,7 @@ static ssize_t bcm7429_fb_write(struct fb_info *info, const char __user *buf,
 static void bcm7429_fb_fillrect(struct fb_info *info,
 				const struct fb_fillrect *rect)
 {
-	cfb_fillrect(info, rect);
+	sys_fillrect(info, rect);
 	bcm7429_fb_flush_rect(info, rect->dx, rect->dy,
 			      rect->width, rect->height);
 }
@@ -1392,7 +1401,7 @@ static void bcm7429_fb_fillrect(struct fb_info *info,
 static void bcm7429_fb_copyarea(struct fb_info *info,
 				const struct fb_copyarea *area)
 {
-	cfb_copyarea(info, area);
+	sys_copyarea(info, area);
 	bcm7429_fb_flush_rect(info, area->dx, area->dy,
 			      area->width, area->height);
 }
@@ -1400,7 +1409,7 @@ static void bcm7429_fb_copyarea(struct fb_info *info,
 static void bcm7429_fb_imageblit(struct fb_info *info,
 				 const struct fb_image *image)
 {
-	cfb_imageblit(info, image);
+	sys_imageblit(info, image);
 	bcm7429_fb_flush_rect(info, image->dx, image->dy,
 			      image->width, image->height);
 }
@@ -1415,7 +1424,7 @@ static int bcm7429_fb_sync(struct fb_info *info)
 
 static const struct fb_ops bcm7429_fb_ops = {
 	.owner		= THIS_MODULE,
-	.fb_read	= fb_io_read,
+	.fb_read	= fb_sys_read,
 	.fb_write	= bcm7429_fb_write,
 	.fb_fillrect	= bcm7429_fb_fillrect,
 	.fb_copyarea	= bcm7429_fb_copyarea,
@@ -1442,7 +1451,7 @@ static int bcm7429_fb_probe(struct platform_device *pdev)
 	bool init_1080p = true;
 	unsigned long prot_cca;
 	u32 i, pixels;
-	u32 __iomem *fb32;
+	u32 *fb32;
 	int ret;
 
 	mem_np = of_parse_phandle(dev->of_node, "memory-region", 0);
@@ -1519,11 +1528,15 @@ static int bcm7429_fb_probe(struct platform_device *pdev)
 	info->screen_size = par->vram_size;
 
 	/* Initialize VRAM to opaque black (0xff000000) and commit to DRAM */
-	fb32 = (u32 __iomem *)info->screen_base;
+	fb32 = (u32 *)info->screen_buffer;
 	pixels = par->vram_size / 4;
 	for (i = 0; i < pixels; i++)
-		__raw_writel(0xff000000U, &fb32[i]);
+		fb32[i] = 0xff000000U;
 	bcm7429_fb_flush_range(par, 0, par->vram_size);
+
+	info->flags = FBINFO_VIRTFB | FBINFO_HWACCEL_YPAN;
+	if (par->map_mode == BCM7429_MAP_CACHED)
+		info->flags |= FBINFO_READS_FAST;
 
 	strscpy(info->fix.id, "bcm7429-fb", sizeof(info->fix.id));
 	info->fix.type = FB_TYPE_PACKED_PIXELS;

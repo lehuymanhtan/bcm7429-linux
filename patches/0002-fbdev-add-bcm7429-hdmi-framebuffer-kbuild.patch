@@ -7,7 +7,7 @@
 +config FB_BCM7429
 +	tristate "Broadcom BCM7429 HDMI / BVN GFD_0 framebuffer support"
 +	depends on FB && OF
-+	select FB_IOMEM_HELPERS
++	select FB_SYSMEM_HELPERS
 +	help
 +	  Open-source framebuffer driver for Broadcom BCM7429 BVN (GFD_0,
 +	  CMP_0, RDC), VEC, and HDMI_TX display hardware (1080p60 / 720p60).
