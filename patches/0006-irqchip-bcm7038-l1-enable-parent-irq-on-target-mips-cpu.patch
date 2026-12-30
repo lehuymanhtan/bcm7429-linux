@@ -1,0 +1,73 @@
+--- a/drivers/irqchip/irq-bcm7038-l1.c
++++ b/drivers/irqchip/irq-bcm7038-l1.c
+@@ -27,6 +27,10 @@
+ #include <linux/irqchip.h>
+ #include <linux/irqchip/chained_irq.h>
+ #include <linux/syscore_ops.h>
++#if defined(CONFIG_MIPS) && defined(CONFIG_SMP)
++#include <asm/hazards.h>
++#include <asm/mipsregs.h>
++#endif
+ 
+ #define IRQS_PER_WORD		32
+ #define REG_BYTES_PER_IRQ_WORD	(sizeof(u32) * 4)
+@@ -219,6 +223,24 @@
+ }
+ #endif
+ 
++#if defined(CONFIG_MIPS) && defined(CONFIG_SMP)
++static void bcm7038_l1_unmask_mips_parent(void *info)
++{
++	unsigned long mask = (unsigned long)info;
++
++	set_c0_status(mask);
++	irq_enable_hazard();
++}
++
++static void bcm7038_l1_mask_mips_parent(void *info)
++{
++	unsigned long mask = (unsigned long)info;
++
++	clear_c0_status(mask);
++	irq_disable_hazard();
++}
++#endif
++
+ static int bcm7038_l1_init_one(struct device_node *dn, unsigned int idx,
+ 			       struct bcm7038_l1_chip *intc)
+ {
+@@ -277,6 +299,34 @@
+ 	irq_set_chained_handler_and_data(parent_irq, bcm7038_l1_irq_handle,
+ 					 intc);
+ 
++#if defined(CONFIG_MIPS) && defined(CONFIG_SMP)
++	/*
++	 * irq_bcm7038_l1 probes as a platform driver after SMP bringup, so
++	 * irq_set_chained_handler_and_data() unmasks the parent MIPS CPU IRQ
++	 * only on whichever CPU happens to run probe. Ensure the parent IPx
++	 * bit is enabled on the target CPU owning this L1 bank and cleared on
++	 * other CPUs (on BMIPS5000, HW IRQ0 routes only to CPU0 and HW IRQ1
++	 * only to CPU1).
++	 */
++	{
++		struct irq_data *pd = irq_get_irq_data(parent_irq);
++
++		if (pd) {
++			unsigned long mask = IE_SW0 << pd->hwirq;
++			int lcpu;
++
++			for_each_online_cpu(lcpu) {
++				smp_call_function_single(
++					lcpu,
++					cpu_logical_map(lcpu) == idx ?
++						bcm7038_l1_unmask_mips_parent :
++						bcm7038_l1_mask_mips_parent,
++					(void *)mask, 1);
++			}
++		}
++	}
++#endif
++
+ 	return 0;
+ }
+ 
