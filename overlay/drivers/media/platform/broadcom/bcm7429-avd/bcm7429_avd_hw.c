@@ -1665,275 +1665,6 @@ static bool use_m2mc = true;
 module_param(use_m2mc, bool, 0644);
 MODULE_PARM_DESC(use_m2mc, "Use M2MC 2D hardware destriping when available (default: true)");
 
-#define M2MC_PKT_GRP_ALL		0x7ff2U
-#define M2MC_PKT_STRIDE			512U
-
-struct bcm7429_m2mc_state {
-	/* Group 14 (13w): 0x104..0x134 */
-	u32 src_feeder_enable;
-	u32 src_addr_0;
-	u32 src_stride_0;
-	u32 src_addr_1;
-	u32 src_stride_1;
-	u32 src_fmt_def1;
-	u32 src_fmt_def2;
-	u32 src_fmt_def3;
-	u32 src1_fmt_def1;
-	u32 src1_fmt_def2;
-	u32 src1_fmt_def3;
-	u32 src_w_alpha;
-	u32 src_const_color;
-	/* Group 13 (10w): 0x138..0x15c */
-	u32 dst_feeder_enable;
-	u32 dst_addr_0;
-	u32 dst_stride_0;
-	u32 dst_addr_1;
-	u32 dst_stride_1;
-	u32 dst_fmt_def1;
-	u32 dst_fmt_def2;
-	u32 dst_fmt_def3;
-	u32 dst_w_alpha;
-	u32 dst_const_color;
-	/* Group 12 (8w): 0x160..0x17c */
-	u32 out_feeder_enable;
-	u32 out_addr_0;
-	u32 out_stride_0;
-	u32 out_addr_1;
-	u32 out_stride_1;
-	u32 out_fmt_def1;
-	u32 out_fmt_def2;
-	u32 out_fmt_def3;
-	/* Group 11 (17w): 0x180..0x1c0 */
-	u32 blit_header;
-	u32 blit_src_tl;
-	u32 blit_src_sz;
-	u32 blit_src_tl_1;
-	u32 blit_src_sz_1;
-	u32 blit_stripe_hw_0;
-	u32 blit_stripe_hw_1;
-	u32 blit_dst_tl;
-	u32 blit_dst_sz;
-	u32 blit_out_tl;
-	u32 blit_out_sz;
-	u32 blit_in_stripe_w;
-	u32 blit_in_stripe_w_1;
-	u32 blit_out_stripe_w;
-	u32 blit_stripe_ovl;
-	u32 blit_stripe_ovl_1;
-	u32 blit_ctrl;
-	/* Group 10 (13w): 0x1c4..0x1f4 */
-	u32 scaler_ctrl;
-	u32 h_avg_cnt;
-	u32 h_avg_coeff;
-	u32 v_avg_cnt;
-	u32 v_avg_coeff;
-	u32 h_init_phase;
-	u32 h_step;
-	u32 h1_init_phase;
-	u32 h1_step;
-	u32 v_init_phase;
-	u32 v_step;
-	u32 v1_init_phase;
-	u32 v1_step;
-	/* Group 9 (4w): 0x1f8..0x204 */
-	u32 blend_color_op;
-	u32 blend_alpha_op;
-	u32 blend_const_color;
-	u32 blend_ckey_action;
-	/* Group 8 (5w): 0x208..0x218 */
-	u32 rop_op;
-	u32 rop_pat_top;
-	u32 rop_pat_bot;
-	u32 rop_pat_col0;
-	u32 rop_pat_col1;
-	/* Group 7 (5w): 0x21c..0x22c */
-	u32 src_ckey[5];
-	/* Group 6 (5w): 0x230..0x240 */
-	u32 dst_ckey[5];
-	/* Group 5 (16w): 0x244..0x280 */
-	u32 filter[16];
-	/* Group 4 (12w): 0x284..0x2b0 */
-	u32 cmatrix[12];
-	/* Group 1 (1w): 0x400 */
-	u32 clut_addr;
-};
-
-static inline u32 m2mc_rd(struct bcm7429_avd_dev *dev, u32 off)
-{
-	return __raw_readl(dev->m2mc_mmio + off);
-}
-
-static inline void m2mc_wr(struct bcm7429_avd_dev *dev, u32 off, u32 val)
-{
-	__raw_writel(val, dev->m2mc_mmio + off);
-	wmb();
-}
-
-static void m2mc_hw_reset(struct bcm7429_avd_dev *dev)
-{
-	int i;
-
-	m2mc_wr(dev, M2MC_GFX_RGR_SW_RESET_0, 2U);
-	m2mc_wr(dev, M2MC_GFX_RGR_SW_RESET_0, 0U);
-	m2mc_wr(dev, M2MC_SW_RESET_WAIT, 1U);
-	for (i = 0; i < 10000; i++) {
-		if (m2mc_rd(dev, M2MC_BLIT_STATUS) == 0U)
-			break;
-		udelay(1);
-	}
-	m2mc_wr(dev, M2MC_GFX_RGR_SW_RESET_0, 2U);
-	m2mc_wr(dev, M2MC_GFX_RGR_SW_RESET_0, 0U);
-	m2mc_wr(dev, M2MC_GFX_L2_CLEAR, M2MC_GFX_L2_M2MC_BIT);
-}
-
-irqreturn_t bcm7429_avd_m2mc_isr(int irq, void *priv)
-{
-	struct bcm7429_avd_dev *dev = priv;
-	u32 stat;
-
-	if (!dev->m2mc_mmio)
-		return IRQ_NONE;
-
-	stat = m2mc_rd(dev, M2MC_GFX_L2_STATUS);
-	if (!(stat & M2MC_GFX_L2_M2MC_BIT))
-		return IRQ_NONE;
-
-	m2mc_wr(dev, M2MC_GFX_L2_CLEAR, M2MC_GFX_L2_M2MC_BIT);
-	if (m2mc_rd(dev, M2MC_LIST_STATUS) & 2U)
-		complete(&dev->m2mc_done);
-	return IRQ_HANDLED;
-}
-
-void bcm7429_avd_m2mc_init(struct bcm7429_avd_dev *dev)
-{
-	u32 rev;
-
-	dev->m2mc_ready = false;
-	if (!dev->m2mc_mmio || dev->mem_size < AVD_M2MC_STAGE_OFF + AVD_M2MC_STAGE_SZ)
-		return;
-
-	/* Ungate M2MC clocks and ensure GFX SRAM is powered up */
-	if (dev->clk_mmio) {
-		__raw_writel(__raw_readl(dev->clk_mmio + CLKGEN_GFX_M2MC_SRAM) & ~0x1U,
-			     dev->clk_mmio + CLKGEN_GFX_M2MC_SRAM);
-		__raw_writel(__raw_readl(dev->clk_mmio + CLKGEN_GFX_M2MC_CLKS) | 0x1fU,
-			     dev->clk_mmio + CLKGEN_GFX_M2MC_CLKS);
-		wmb();
-		udelay(10);
-	}
-
-	rev = m2mc_rd(dev, M2MC_REVISION);
-	if (!rev || rev == 0xffffffffU) {
-		dev_warn(dev->dev, "M2MC revision 0x%08x invalid; using CPU detiler\n", rev);
-		return;
-	}
-
-	m2mc_hw_reset(dev);
-	if (dev->m2mc_irq > 0)
-		m2mc_wr(dev, M2MC_GFX_L2_MASK_CLEAR, M2MC_GFX_L2_M2MC_BIT);
-
-	dev->m2mc_ready = true;
-	dev_info(dev->dev, "M2MC 2D hardware destriper ready (rev=0x%02x, irq=%d)\n",
-		 rev, dev->m2mc_irq);
-}
-
-static void m2mc_state_init(struct bcm7429_m2mc_state *st, u32 dummy_pa)
-{
-	int i;
-
-	memset(st, 0, sizeof(*st));
-	st->src_feeder_enable = 1U;
-	st->src_addr_0 = dummy_pa;
-	st->src_fmt_def1 = 0x00051000U;
-	st->src_fmt_def3 = 0x00211e00U;
-	st->src1_fmt_def3 = 0x00211e00U;
-	st->src_w_alpha = 0x00ff00ffU;
-	st->src_const_color = 0xff000000U;
-
-	st->dst_fmt_def3 = 0x00001e00U;
-
-	st->out_feeder_enable = 1U;
-	st->out_addr_0 = dummy_pa;
-	st->out_stride_0 = 4U;
-	st->out_fmt_def1 = 0x00008888U;
-	st->out_fmt_def2 = 0x00000000U;
-
-	st->blend_color_op = 0x00000201U;
-	st->blend_alpha_op = 0x00000205U;
-	st->blend_ckey_action = 0x000000faU;
-	st->rop_op = 0x000000ccU;
-
-	/* Bilinear filter coeffs: [0, 0x400, 0, 0x200] x 4 */
-	for (i = 0; i < 4; i++) {
-		st->filter[i * 4 + 0] = 0x00000000U;
-		st->filter[i * 4 + 1] = 0x00000400U;
-		st->filter[i * 4 + 2] = 0x00000000U;
-		st->filter[i * 4 + 3] = 0x00000200U;
-	}
-
-	st->clut_addr = dummy_pa;
-}
-
-static void m2mc_emit_pkt(struct bcm7429_avd_dev *dev, u32 pkt_slot,
-			  const struct bcm7429_m2mc_state *st, u32 next_pa)
-{
-	u32 __iomem *p = (u32 __iomem *)(dev->mem_uc + AVD_M2MC_PKT_OFF +
-					 pkt_slot * M2MC_PKT_STRIDE);
-	const u32 *src = (const u32 *)st;
-	u32 i;
-
-	__raw_writel(next_pa, &p[0]);
-	__raw_writel(M2MC_PKT_GRP_ALL, &p[1]);
-	for (i = 0; i < sizeof(*st) / sizeof(u32); i++)
-		__raw_writel(src[i], &p[2 + i]);
-}
-
-static int m2mc_run_list(struct bcm7429_avd_dev *dev, u32 first_pkt_pa)
-{
-	unsigned long deadline;
-
-	wmb();
-	m2mc_wr(dev, M2MC_GFX_L2_CLEAR, M2MC_GFX_L2_M2MC_BIT);
-	reinit_completion(&dev->m2mc_done);
-
-	/* Stop previous list so LIST_STATUS resets before latching FIRST_PKT */
-	m2mc_wr(dev, M2MC_LIST_CTRL, 0U);
-	(void)m2mc_rd(dev, M2MC_LIST_STATUS);
-	m2mc_wr(dev, M2MC_LIST_FIRST_PKT, first_pkt_pa);
-	m2mc_wr(dev, M2MC_LIST_CTRL, 6U);
-
-	if (dev->m2mc_irq > 0) {
-		if (!wait_for_completion_timeout(&dev->m2mc_done,
-						 msecs_to_jiffies(50))) {
-			if (!((m2mc_rd(dev, M2MC_LIST_STATUS) & 2U) &&
-			      m2mc_rd(dev, M2MC_BLIT_STATUS) == 0U)) {
-				dev_warn_ratelimited(dev->dev,
-						     "M2MC IRQ timeout (LSTAT=0x%x BSTAT=0x%x)\n",
-						     m2mc_rd(dev, M2MC_LIST_STATUS),
-						     m2mc_rd(dev, M2MC_BLIT_STATUS));
-				m2mc_hw_reset(dev);
-				return -ETIMEDOUT;
-			}
-		}
-	}
-
-	deadline = jiffies + msecs_to_jiffies(50);
-	while (!((m2mc_rd(dev, M2MC_LIST_STATUS) & 2U) &&
-		 m2mc_rd(dev, M2MC_BLIT_STATUS) == 0U)) {
-		if (time_after(jiffies, deadline)) {
-			dev_warn_ratelimited(dev->dev,
-					     "M2MC poll timeout (LSTAT=0x%x BSTAT=0x%x)\n",
-					     m2mc_rd(dev, M2MC_LIST_STATUS),
-					     m2mc_rd(dev, M2MC_BLIT_STATUS));
-			m2mc_hw_reset(dev);
-			return -ETIMEDOUT;
-		}
-		usleep_range(100, 250);
-	}
-
-	return 0;
-}
-
 static int bcm7429_avd_m2mc_detile(struct bcm7429_avd_dev *dev,
 				   u32 luma_pa, u32 chroma_pa,
 				   u32 luma_sh, u32 chroma_sh,
@@ -1941,11 +1672,7 @@ static int bcm7429_avd_m2mc_detile(struct bcm7429_avd_dev *dev,
 				   u32 out_w, u32 out_h,
 				   u32 pixfmt, u32 dst_pa, u32 dst_bpl)
 {
-	u32 pkt0_pa = (u32)dev->mem_pa + AVD_M2MC_PKT_OFF;
-	u32 pkt1_pa = pkt0_pa + M2MC_PKT_STRIDE;
-	u32 pkt2_pa = pkt0_pa + 2U * M2MC_PKT_STRIDE;
-	u32 dummy_pa = (u32)dev->mem_pa + AVD_M2MC_DUMMY_OFF;
-	struct bcm7429_m2mc_state st;
+	struct bcm7429_m2mc_state *pkts = dev->m2mc_pkts;
 	u32 uv_w = out_w >> 1;
 	u32 uv_h = out_h >> 1;
 	u32 cx = crop_x & ~1U;
@@ -1954,50 +1681,49 @@ static int bcm7429_avd_m2mc_detile(struct bcm7429_avd_dev *dev,
 	switch (pixfmt) {
 	case V4L2_PIX_FMT_NV12:
 		/* Packet 0: Striped Y8 -> Linear Y8 */
-		m2mc_state_init(&st, dummy_pa);
-		st.src_addr_0 = luma_pa;
-		st.src_stride_0 = 128U;
-		st.src_fmt_def1 = 0x000f0800U;
-		st.src_fmt_def3 = 0x00211600U;
-		st.out_addr_0 = dst_pa;
-		st.out_stride_0 = dst_bpl;
-		st.out_fmt_def1 = 0x00000800U;
-		st.out_fmt_def3 = 0x00001600U;
-		st.blit_header = 0x00004000U;
-		st.blit_src_tl = (cy << 16) | cx;
-		st.blit_src_sz = (out_w << 16) | out_h;
-		st.blit_src_tl_1 = st.blit_src_tl;
-		st.blit_src_sz_1 = st.blit_src_sz;
-		st.blit_stripe_hw_0 = (luma_sh << 16) | 1U;
-		st.blit_stripe_hw_1 = (chroma_sh << 16) | 1U;
-		st.blit_dst_sz = st.blit_src_sz;
-		st.blit_out_sz = st.blit_src_sz;
-		m2mc_emit_pkt(dev, 0, &st, pkt1_pa);
+		bcm7429_m2mc_state_init(&pkts[0]);
+		pkts[0].src_addr_0 = luma_pa;
+		pkts[0].src_stride_0 = 128U;
+		pkts[0].src_fmt_def1 = 0x000f0800U;
+		pkts[0].src_fmt_def3 = 0x00211600U;
+		pkts[0].out_addr_0 = dst_pa;
+		pkts[0].out_stride_0 = dst_bpl;
+		pkts[0].out_fmt_def1 = 0x00000800U;
+		pkts[0].out_fmt_def2 = 0x00000000U;
+		pkts[0].out_fmt_def3 = 0x00001600U;
+		pkts[0].blit_header = 0x00004000U;
+		pkts[0].blit_src_tl = (cy << 16) | cx;
+		pkts[0].blit_src_sz = (out_w << 16) | out_h;
+		pkts[0].blit_src_tl_1 = pkts[0].blit_src_tl;
+		pkts[0].blit_src_sz_1 = pkts[0].blit_src_sz;
+		pkts[0].blit_stripe_hw_0 = (luma_sh << 16) | 1U;
+		pkts[0].blit_stripe_hw_1 = (chroma_sh << 16) | 1U;
+		pkts[0].blit_dst_sz = pkts[0].blit_src_sz;
+		pkts[0].blit_out_sz = pkts[0].blit_src_sz;
 
 		/* Packet 1: Striped Cb8_Cr8 -> Linear NV12 [Cb,Cr] */
-		m2mc_state_init(&st, dummy_pa);
-		st.src_addr_0 = chroma_pa;
-		st.src_stride_0 = 128U;
-		st.src_fmt_def1 = 0x000f0088U;
-		st.src_fmt_def2 = 0x00000800U;
-		st.src_fmt_def3 = 0x00211800U;
-		st.out_addr_0 = dst_pa + dst_bpl * out_h;
-		st.out_stride_0 = dst_bpl;
-		st.out_fmt_def1 = 0x00000088U;
-		st.out_fmt_def2 = 0x00000008U;
-		st.out_fmt_def3 = 0x00001800U;
-		st.blit_header = 0x00004000U;
-		st.blit_src_tl = ((cy >> 1) << 16) | (cx >> 1);
-		st.blit_src_sz = (uv_w << 16) | uv_h;
-		st.blit_src_tl_1 = st.blit_src_tl;
-		st.blit_src_sz_1 = st.blit_src_sz;
-		st.blit_stripe_hw_0 = (chroma_sh << 16) | 1U;
-		st.blit_stripe_hw_1 = (chroma_sh << 16) | 1U;
-		st.blit_dst_sz = st.blit_src_sz;
-		st.blit_out_sz = st.blit_src_sz;
-		m2mc_emit_pkt(dev, 1, &st, 1U);
+		bcm7429_m2mc_state_init(&pkts[1]);
+		pkts[1].src_addr_0 = chroma_pa;
+		pkts[1].src_stride_0 = 128U;
+		pkts[1].src_fmt_def1 = 0x000f0088U;
+		pkts[1].src_fmt_def2 = 0x00000800U;
+		pkts[1].src_fmt_def3 = 0x00211800U;
+		pkts[1].out_addr_0 = dst_pa + dst_bpl * out_h;
+		pkts[1].out_stride_0 = dst_bpl;
+		pkts[1].out_fmt_def1 = 0x00000088U;
+		pkts[1].out_fmt_def2 = 0x00000008U;
+		pkts[1].out_fmt_def3 = 0x00001800U;
+		pkts[1].blit_header = 0x00004000U;
+		pkts[1].blit_src_tl = ((cy >> 1) << 16) | (cx >> 1);
+		pkts[1].blit_src_sz = (uv_w << 16) | uv_h;
+		pkts[1].blit_src_tl_1 = pkts[1].blit_src_tl;
+		pkts[1].blit_src_sz_1 = pkts[1].blit_src_sz;
+		pkts[1].blit_stripe_hw_0 = (chroma_sh << 16) | 1U;
+		pkts[1].blit_stripe_hw_1 = (chroma_sh << 16) | 1U;
+		pkts[1].blit_dst_sz = pkts[1].blit_src_sz;
+		pkts[1].blit_out_sz = pkts[1].blit_src_sz;
 
-		return m2mc_run_list(dev, pkt0_pa);
+		return bcm7429_m2mc_submit_packets(pkts, 2U);
 
 	case V4L2_PIX_FMT_YUV420: {
 		u32 uv_bpl = dst_bpl >> 1;
@@ -2005,99 +1731,99 @@ static int bcm7429_avd_m2mc_detile(struct bcm7429_avd_dev *dev,
 		u32 v_pa = u_pa + uv_bpl * uv_h;
 
 		/* Packet 0: Striped Y8 -> Linear Y8 */
-		m2mc_state_init(&st, dummy_pa);
-		st.src_addr_0 = luma_pa;
-		st.src_stride_0 = 128U;
-		st.src_fmt_def1 = 0x000f0800U;
-		st.src_fmt_def3 = 0x00211600U;
-		st.out_addr_0 = dst_pa;
-		st.out_stride_0 = dst_bpl;
-		st.out_fmt_def1 = 0x00000800U;
-		st.out_fmt_def3 = 0x00001600U;
-		st.blit_header = 0x00004000U;
-		st.blit_src_tl = (cy << 16) | cx;
-		st.blit_src_sz = (out_w << 16) | out_h;
-		st.blit_src_tl_1 = st.blit_src_tl;
-		st.blit_src_sz_1 = st.blit_src_sz;
-		st.blit_stripe_hw_0 = (luma_sh << 16) | 1U;
-		st.blit_stripe_hw_1 = (chroma_sh << 16) | 1U;
-		st.blit_dst_sz = st.blit_src_sz;
-		st.blit_out_sz = st.blit_src_sz;
-		m2mc_emit_pkt(dev, 0, &st, pkt1_pa);
+		bcm7429_m2mc_state_init(&pkts[0]);
+		pkts[0].src_addr_0 = luma_pa;
+		pkts[0].src_stride_0 = 128U;
+		pkts[0].src_fmt_def1 = 0x000f0800U;
+		pkts[0].src_fmt_def3 = 0x00211600U;
+		pkts[0].out_addr_0 = dst_pa;
+		pkts[0].out_stride_0 = dst_bpl;
+		pkts[0].out_fmt_def1 = 0x00000800U;
+		pkts[0].out_fmt_def2 = 0x00000000U;
+		pkts[0].out_fmt_def3 = 0x00001600U;
+		pkts[0].blit_header = 0x00004000U;
+		pkts[0].blit_src_tl = (cy << 16) | cx;
+		pkts[0].blit_src_sz = (out_w << 16) | out_h;
+		pkts[0].blit_src_tl_1 = pkts[0].blit_src_tl;
+		pkts[0].blit_src_sz_1 = pkts[0].blit_src_sz;
+		pkts[0].blit_stripe_hw_0 = (luma_sh << 16) | 1U;
+		pkts[0].blit_stripe_hw_1 = (chroma_sh << 16) | 1U;
+		pkts[0].blit_dst_sz = pkts[0].blit_src_sz;
+		pkts[0].blit_out_sz = pkts[0].blit_src_sz;
 
 		/* Packet 1: Striped Cb8_Cr8 -> Linear U (Cb8) */
-		m2mc_state_init(&st, dummy_pa);
-		st.src_addr_0 = chroma_pa;
-		st.src_stride_0 = 128U;
-		st.src_fmt_def1 = 0x000f0088U;
-		st.src_fmt_def2 = 0x00000800U;
-		st.src_fmt_def3 = 0x00211800U;
-		st.out_addr_0 = u_pa;
-		st.out_stride_0 = uv_bpl;
-		st.out_fmt_def1 = 0x00000080U;
-		st.out_fmt_def3 = 0x00001a00U;
-		st.blit_header = 0x00004000U;
-		st.blit_src_tl = ((cy >> 1) << 16) | (cx >> 1);
-		st.blit_src_sz = (uv_w << 16) | uv_h;
-		st.blit_src_tl_1 = st.blit_src_tl;
-		st.blit_src_sz_1 = st.blit_src_sz;
-		st.blit_stripe_hw_0 = (chroma_sh << 16) | 1U;
-		st.blit_stripe_hw_1 = (chroma_sh << 16) | 1U;
-		st.blit_dst_sz = st.blit_src_sz;
-		st.blit_out_sz = st.blit_src_sz;
-		m2mc_emit_pkt(dev, 1, &st, pkt2_pa);
+		bcm7429_m2mc_state_init(&pkts[1]);
+		pkts[1].src_addr_0 = chroma_pa;
+		pkts[1].src_stride_0 = 128U;
+		pkts[1].src_fmt_def1 = 0x000f0088U;
+		pkts[1].src_fmt_def2 = 0x00000800U;
+		pkts[1].src_fmt_def3 = 0x00211800U;
+		pkts[1].out_addr_0 = u_pa;
+		pkts[1].out_stride_0 = uv_bpl;
+		pkts[1].out_fmt_def1 = 0x00000080U;
+		pkts[1].out_fmt_def2 = 0x00000000U;
+		pkts[1].out_fmt_def3 = 0x00001a00U;
+		pkts[1].blit_header = 0x00004000U;
+		pkts[1].blit_src_tl = ((cy >> 1) << 16) | (cx >> 1);
+		pkts[1].blit_src_sz = (uv_w << 16) | uv_h;
+		pkts[1].blit_src_tl_1 = pkts[1].blit_src_tl;
+		pkts[1].blit_src_sz_1 = pkts[1].blit_src_sz;
+		pkts[1].blit_stripe_hw_0 = (chroma_sh << 16) | 1U;
+		pkts[1].blit_stripe_hw_1 = (chroma_sh << 16) | 1U;
+		pkts[1].blit_dst_sz = pkts[1].blit_src_sz;
+		pkts[1].blit_out_sz = pkts[1].blit_src_sz;
 
 		/* Packet 2: Striped Cb8_Cr8 -> Linear V (Cr8) */
-		st.out_addr_0 = v_pa;
-		st.out_fmt_def1 = 0x00000008U;
-		st.out_fmt_def3 = 0x00001c00U;
-		m2mc_emit_pkt(dev, 2, &st, 1U);
+		pkts[2] = pkts[1];
+		pkts[2].out_addr_0 = v_pa;
+		pkts[2].out_fmt_def1 = 0x00000008U;
+		pkts[2].out_fmt_def2 = 0x00000000U;
+		pkts[2].out_fmt_def3 = 0x00001c00U;
 
-		return m2mc_run_list(dev, pkt0_pa);
+		return bcm7429_m2mc_submit_packets(pkts, 3U);
 	}
 
 	case V4L2_PIX_FMT_YUYV: {
 		u32 out_sw = (out_w > 120U) ? 120U : (out_w & ~1U);
 
 		/* Single dual-plane destripe + 4:2:0 -> 4:2:2 YUYV packet */
-		m2mc_state_init(&st, dummy_pa);
-		st.src_addr_0 = luma_pa;
-		st.src_stride_0 = 128U;
-		st.src_addr_1 = chroma_pa;
-		st.src_stride_1 = 128U;
-		st.src_fmt_def1 = 0x000f0800U;
-		st.src_fmt_def3 = 0x00211600U;
-		st.src1_fmt_def1 = 0x000f0088U;
-		st.src1_fmt_def2 = 0x00000800U;
-		st.src1_fmt_def3 = 0x00211800U;
-		st.out_addr_0 = dst_pa;
-		st.out_stride_0 = dst_bpl;
-		st.out_fmt_def1 = 0x00048888U;
-		st.out_fmt_def2 = 0x00100818U;
-		st.blit_header = 0x80004000U;
-		st.blit_src_tl = (cy << 16) | cx;
-		st.blit_src_sz = (out_w << 16) | out_h;
-		st.blit_src_tl_1 = ((cy >> 1) << 16) | (cx >> 1);
-		st.blit_src_sz_1 = (uv_w << 16) | uv_h;
-		st.blit_stripe_hw_0 = (luma_sh << 16) | 1U;
-		st.blit_stripe_hw_1 = (chroma_sh << 16) | 1U;
-		st.blit_dst_sz = st.blit_src_sz;
-		st.blit_out_sz = st.blit_src_sz;
-		st.blit_in_stripe_w = out_sw << 16;
-		st.blit_in_stripe_w_1 = (out_sw >> 1) << 16;
-		st.blit_out_stripe_w = out_sw;
-		st.blit_stripe_ovl = 4U;
-		st.blit_stripe_ovl_1 = 4U;
-		st.blit_ctrl = (out_w > 128U) ? 0x00010000U : 0x00000000U;
-		st.scaler_ctrl = 0x00000016U;
-		st.h_step = 0x00100000U;
-		st.h1_init_phase = 0x00fc0000U; /* -0.25: centered chroma */
-		st.h1_step = 0x00080000U;
-		st.v_step = 0x00100000U;
-		st.v1_step = 0x00080000U;
-		m2mc_emit_pkt(dev, 0, &st, 1U);
+		bcm7429_m2mc_state_init(&pkts[0]);
+		pkts[0].src_addr_0 = luma_pa;
+		pkts[0].src_stride_0 = 128U;
+		pkts[0].src_addr_1 = chroma_pa;
+		pkts[0].src_stride_1 = 128U;
+		pkts[0].src_fmt_def1 = 0x000f0800U;
+		pkts[0].src_fmt_def3 = 0x00211600U;
+		pkts[0].src1_fmt_def1 = 0x000f0088U;
+		pkts[0].src1_fmt_def2 = 0x00000800U;
+		pkts[0].src1_fmt_def3 = 0x00211800U;
+		pkts[0].out_addr_0 = dst_pa;
+		pkts[0].out_stride_0 = dst_bpl;
+		pkts[0].out_fmt_def1 = 0x00048888U;
+		pkts[0].out_fmt_def2 = 0x00100818U;
+		pkts[0].blit_header = 0x80004000U;
+		pkts[0].blit_src_tl = (cy << 16) | cx;
+		pkts[0].blit_src_sz = (out_w << 16) | out_h;
+		pkts[0].blit_src_tl_1 = ((cy >> 1) << 16) | (cx >> 1);
+		pkts[0].blit_src_sz_1 = (uv_w << 16) | uv_h;
+		pkts[0].blit_stripe_hw_0 = (luma_sh << 16) | 1U;
+		pkts[0].blit_stripe_hw_1 = (chroma_sh << 16) | 1U;
+		pkts[0].blit_dst_sz = pkts[0].blit_src_sz;
+		pkts[0].blit_out_sz = pkts[0].blit_src_sz;
+		pkts[0].blit_in_stripe_w = out_sw << 16;
+		pkts[0].blit_in_stripe_w_1 = (out_sw >> 1) << 16;
+		pkts[0].blit_out_stripe_w = out_sw;
+		pkts[0].blit_stripe_ovl = 4U;
+		pkts[0].blit_stripe_ovl_1 = 4U;
+		pkts[0].blit_ctrl = (out_w > 128U) ? M2MC_BLIT_CTRL_STRIPE_EN : 0U;
+		pkts[0].scaler_ctrl = 0x00000016U;
+		pkts[0].h_step = 0x00100000U;
+		pkts[0].h1_init_phase = 0x00fc0000U; /* -0.25: centered chroma */
+		pkts[0].h1_step = 0x00080000U;
+		pkts[0].v_step = 0x00100000U;
+		pkts[0].v1_step = 0x00080000U;
 
-		return m2mc_run_list(dev, pkt0_pa);
+		return bcm7429_m2mc_submit_packets(pkts, 1U);
 	}
 
 	default:
@@ -2119,8 +1845,8 @@ void bcm7429_avd_detile_frame(struct bcm7429_avd_dev *dev,
 	if (!dst || !dst_size)
 		return;
 
-	/* Fast path: M2MC 2D hardware destriping (zero-copy into CMA capture buf) */
-	if (use_m2mc && dev->m2mc_ready && !(out_w & 1U) && !(out_h & 1U) &&
+	/* Fast path: shared M2MC 2D hardware destriping (zero-copy into CMA capture buf) */
+	if (use_m2mc && bcm7429_m2mc_ready() && !(out_w & 1U) && !(out_h & 1U) &&
 	    !(dst_bpl & 1U)) {
 		if (dst_pa && dst_pa + dst_size <= 0x10000000ULL) {
 			dma_sync_single_for_device(dev->dev, dst_pa, dst_size,
@@ -2134,7 +1860,8 @@ void bcm7429_avd_detile_frame(struct bcm7429_avd_dev *dev,
 							DMA_FROM_DEVICE);
 				return;
 			}
-		} else if (dst_size <= AVD_M2MC_STAGE_SZ) {
+		} else if (dev->mem_size >= AVD_M2MC_STAGE_OFF + AVD_M2MC_STAGE_SZ &&
+			   dst_size <= AVD_M2MC_STAGE_SZ) {
 			u32 stage_pa = (u32)dev->mem_pa + AVD_M2MC_STAGE_OFF;
 			void *stage_va = (u8 *)dev->mem_cached + AVD_M2MC_STAGE_OFF;
 

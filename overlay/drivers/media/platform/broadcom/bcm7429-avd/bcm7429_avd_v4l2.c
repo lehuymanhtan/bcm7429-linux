@@ -1334,10 +1334,13 @@ static int bcm7429_avd_probe(struct platform_device *pdev)
 	mutex_init(&avd->dev_mutex);
 	mutex_init(&avd->hw_lock);
 	init_completion(&avd->mbx_done);
-	init_completion(&avd->m2mc_done);
 	INIT_DELAYED_WORK(&avd->worker, bcm7429_avd_worker);
 
-	/* 1. Map dedicated AVD0/SVD0, XPT_RAVE, and optional M2MC MMIO regions */
+	avd->m2mc_pkts = devm_kcalloc(dev, 3, sizeof(*avd->m2mc_pkts), GFP_KERNEL);
+	if (!avd->m2mc_pkts)
+		return -ENOMEM;
+
+	/* 1. Map dedicated AVD0/SVD0 and XPT_RAVE MMIO regions */
 	avd->avd_mmio = devm_platform_ioremap_resource_byname(pdev, "avd");
 	if (IS_ERR(avd->avd_mmio))
 		return dev_err_probe(dev, PTR_ERR(avd->avd_mmio),
@@ -1351,15 +1354,6 @@ static int bcm7429_avd_probe(struct platform_device *pdev)
 	if (IS_ERR(avd->rave_mmio))
 		return dev_err_probe(dev, PTR_ERR(avd->rave_mmio),
 				     "failed to map rave MMIO\n");
-
-	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "m2mc")) {
-		avd->m2mc_mmio = devm_platform_ioremap_resource_byname(pdev, "m2mc");
-		if (IS_ERR(avd->m2mc_mmio)) {
-			dev_warn(dev, "Failed to map m2mc MMIO (%ld); using CPU detiler\n",
-				 PTR_ERR(avd->m2mc_mmio));
-			avd->m2mc_mmio = NULL;
-		}
-	}
 
 	/* 2. Lookup shared SUN_TOP_CTRL syscon (or ioremap fallback) & CLKGEN */
 	avd->sun_regmap = syscon_regmap_lookup_by_phandle(dev->of_node,
@@ -1410,7 +1404,7 @@ static int bcm7429_avd_probe(struct platform_device *pdev)
 		return -ENOMEM;
 #endif
 
-	/* 4. Optional SVD0_0_CPU_INTR (hwirq 37) and M2MC GFX_L2 (hwirq 19) IRQs */
+	/* 4. Optional SVD0_0_CPU_INTR (hwirq 37) IRQ */
 	avd->irq = platform_get_irq_optional(pdev, 0);
 	if (avd->irq > 0) {
 		ret = devm_request_irq(dev, avd->irq, bcm7429_avd_isr,
@@ -1420,21 +1414,6 @@ static int bcm7429_avd_probe(struct platform_device *pdev)
 				 avd->irq, ret);
 			avd->irq = 0;
 		}
-	}
-
-	if (avd->m2mc_mmio) {
-		avd->m2mc_irq = platform_get_irq_optional(pdev, 1);
-		if (avd->m2mc_irq > 0) {
-			ret = devm_request_irq(dev, avd->m2mc_irq,
-					       bcm7429_avd_m2mc_isr,
-					       IRQF_SHARED, "bcm7429-m2mc", avd);
-			if (ret) {
-				dev_warn(dev, "Failed to request M2MC IRQ %d (%d); using polling\n",
-					 avd->m2mc_irq, ret);
-				avd->m2mc_irq = 0;
-			}
-		}
-		bcm7429_avd_m2mc_init(avd);
 	}
 
 	/* 5. Create ordered workqueue & register V4L2 M2M video device */

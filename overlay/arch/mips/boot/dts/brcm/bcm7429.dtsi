@@ -292,15 +292,22 @@
 			status = "disabled";
 		};
 
+		m2mc: graphics-2d@460000 {
+			compatible = "brcm,bcm7429-m2mc";
+			reg = <0x460000 0x5000>;
+			interrupt-parent = <&periph_intc>;
+			interrupts = <19>;
+			status = "disabled";
+		};
+
 		avd0: video-codec@0 {
 			compatible = "brcm,bcm7429-avd";
-			reg = <0x000000 0x180000>, <0x220000 0x004000>,
-			      <0x460000 0x005000>;
-			reg-names = "avd", "rave", "m2mc";
+			reg = <0x000000 0x180000>, <0x220000 0x004000>;
+			reg-names = "avd", "rave";
 			brcm,sun-top-ctrl = <&sun_top_ctrl>;
 			interrupt-parent = <&periph_intc>;
-			interrupts = <37>, <19>;
-			interrupt-names = "avd", "m2mc";
+			interrupts = <37>;
+			interrupt-names = "avd";
 			status = "disabled";
 		};
 	};

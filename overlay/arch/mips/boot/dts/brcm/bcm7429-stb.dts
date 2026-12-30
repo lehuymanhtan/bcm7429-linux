@@ -25,9 +25,9 @@
 		#size-cells = <1>;
 		ranges;
 
-		/* 16 MB contiguous scanout carveout for BVN GFD_0 / HDMI fb0 */
+		/* 32 MB contiguous scanout + EXA offscreen pool for BVN GFD_0 / M2MC */
 		fb_mem: framebuffer@8400000 {
-			reg = <0x08400000 0x01000000>;
+			reg = <0x08400000 0x02000000>;
 			no-map;
 		};
 
@@ -130,6 +130,10 @@
 };
 
 &sata_phy {
+	status = "okay";
+};
+
+&m2mc {
 	status = "okay";
 };
 

@@ -20,6 +20,7 @@
  *     and YUYV/UYVY render 100% opaque.
  */
 
+#include <linux/bcm7429_m2mc.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/fb.h>
@@ -32,6 +33,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
@@ -93,7 +95,10 @@ struct bcm7429_fb_par {
 	phys_addr_t rul_phys;
 
 	struct mutex mode_lock;		/* Serializes modeset/ioctl/open/release */
+	struct mutex blit_lock;		/* Serializes M2MC userspace batch buffers */
 	spinlock_t rul_lock;		/* Guards active_rul_slot & src_start_rul_idx */
+	struct bcm7429_m2mc_state *m2mc_pkts;
+	struct bcm7429_fb_blit_op *m2mc_ops;
 	int active_rul_slot;		/* 0 or 1 */
 	int src_start_rul_idx;		/* Index into active slot (dwords) */
 
@@ -1267,6 +1272,512 @@ out_unlock:
 	return ret;
 }
 
+static int bcm7429_m2mc_fmt_regs(u32 fmt, bool is_src, bool preserve_raw_alpha,
+				 u32 *def1, u32 *def2, u32 *def3, u32 *bpp)
+{
+	u32 src_hi = is_src ? 0x00210000U : 0U;
+
+	switch (fmt) {
+	case BCM7429_PIXFMT_ARGB8888:
+		*bpp = 4U;
+		*def1 = 0x00008888U;
+		*def2 = 0x18100800U;
+		*def3 = src_hi;
+		return 0;
+	case BCM7429_PIXFMT_XRGB8888:
+		*bpp = 4U;
+		*def1 = 0x00008888U;
+		*def2 = 0x18100800U;
+		*def3 = src_hi | (preserve_raw_alpha ? 0U : 0x00001000U);
+		return 0;
+	case BCM7429_PIXFMT_RGB565:
+		*bpp = 2U;
+		*def1 = 0x00000565U;
+		*def2 = 0x000b0500U;
+		*def3 = src_hi | 0x00001000U;
+		return 0;
+	case BCM7429_PIXFMT_A8:
+		*bpp = 1U;
+		*def1 = 0x00058000U;
+		*def2 = 0x00000000U;
+		*def3 = src_hi | 0x00000e00U;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int bcm7429_fb_validate_surf(const struct bcm7429_fb_par *par,
+				    u32 offset, u32 pitch, u32 bpp,
+				    u32 x, u32 y, u32 w, u32 h,
+				    u32 *out_pa, u64 *out_start, u64 *out_end)
+{
+	u64 row_end, first_byte, last_byte;
+
+	if (!w || !h || w > 4096U || h > 4096U)
+		return -EINVAL;
+	if (!pitch || pitch > 32768U || (pitch & (bpp - 1U)))
+		return -EINVAL;
+	if (offset & (bpp - 1U))
+		return -EINVAL;
+
+	row_end = (u64)(x + w) * bpp;
+	if (row_end > pitch)
+		return -EINVAL;
+
+	first_byte = (u64)offset + (u64)y * pitch + (u64)x * bpp;
+	last_byte = (u64)offset + (u64)(y + h - 1U) * pitch + row_end;
+	if (last_byte > par->vram_size)
+		return -EINVAL;
+	if ((u64)par->fb_phys + last_byte > 0x10000000ULL)
+		return -EINVAL;
+
+	*out_pa = (u32)par->fb_phys + offset;
+	if (out_start)
+		*out_start = first_byte;
+	if (out_end)
+		*out_end = last_byte;
+	return 0;
+}
+
+static bool bcm7429_rop_uses_dst(u8 rop)
+{
+	return rop != 0x00U && rop != 0x33U && rop != 0xccU && rop != 0xffU;
+}
+
+static int bcm7429_fb_encode_blit_op(const struct bcm7429_fb_par *par,
+				     const struct bcm7429_fb_blit_op *op,
+				     struct bcm7429_m2mc_state *st)
+{
+	u32 src_def1 = 0, src_def2 = 0, src_def3 = 0, src_bpp = 0;
+	u32 dst_def1 = 0, dst_def2 = 0, dst_def3 = 0, dst_bpp = 0;
+	u32 out_def1 = 0, out_def2 = 0, out_def3 = 0;
+	u32 src_pa = 0, dst_pa = 0;
+	u64 src_start = 0, src_end = 0, dst_start = 0, dst_end = 0;
+	u32 sz_reg, dst_tl_reg;
+	u8 rop;
+	int ret;
+
+	if (op->flags)
+		return -EINVAL;
+
+	bcm7429_m2mc_state_init(st);
+	sz_reg = ((u32)op->width << 16) | op->height;
+	dst_tl_reg = ((u32)op->dst_y << 16) | op->dst_x;
+
+	switch (op->op) {
+	case BCM7429_OP_SOLID_FILL:
+		ret = bcm7429_m2mc_fmt_regs(op->dst_fmt, false, true,
+					    &out_def1, &out_def2, &out_def3,
+					    &dst_bpp);
+		if (ret)
+			return ret;
+		ret = bcm7429_fb_validate_surf(par, op->dst_offset,
+					       op->dst_pitch, dst_bpp,
+					       op->dst_x, op->dst_y,
+					       op->width, op->height,
+					       &dst_pa, NULL, NULL);
+		if (ret)
+			return ret;
+
+		rop = op->rop ? op->rop : 0xccU;
+		st->src_feeder_enable = 1U;
+		st->src_addr_0 = bcm7429_m2mc_dummy_pa();
+		st->src_stride_0 = 0U;
+		st->src_fmt_def1 = 0x00051000U;
+		st->src_fmt_def2 = 0U;
+		st->src_fmt_def3 = 0x00211e00U;
+		st->src_w_alpha = (op->color >> 24) & 0xffU;
+		st->src_const_color = op->color;
+
+		st->out_feeder_enable = 1U;
+		st->out_addr_0 = dst_pa;
+		st->out_stride_0 = op->dst_pitch;
+		st->out_fmt_def1 = out_def1;
+		st->out_fmt_def2 = out_def2;
+		st->out_fmt_def3 = out_def3;
+
+		st->blit_header = 0x00004000U;
+		st->blit_src_tl = 0U;
+		st->blit_src_sz = sz_reg;
+		st->blit_dst_tl = dst_tl_reg;
+		st->blit_dst_sz = sz_reg;
+		st->blit_out_tl = dst_tl_reg;
+		st->blit_out_sz = sz_reg;
+		st->rop_op = rop;
+
+		if (bcm7429_rop_uses_dst(rop)) {
+			st->dst_feeder_enable = 1U;
+			st->dst_addr_0 = dst_pa;
+			st->dst_stride_0 = op->dst_pitch;
+			st->dst_fmt_def1 = out_def1;
+			st->dst_fmt_def2 = out_def2;
+			st->dst_fmt_def3 = out_def3;
+			st->dst_w_alpha = 0x00ff00ffU;
+			st->dst_const_color = 0xff000000U;
+		}
+		return 0;
+
+	case BCM7429_OP_COPY: {
+		bool raw_alpha = (op->src_fmt == op->dst_fmt);
+		u32 ctrl = 0U;
+
+		ret = bcm7429_m2mc_fmt_regs(op->src_fmt, true, raw_alpha,
+					    &src_def1, &src_def2, &src_def3,
+					    &src_bpp);
+		if (ret)
+			return ret;
+		ret = bcm7429_m2mc_fmt_regs(op->dst_fmt, false, raw_alpha,
+					    &out_def1, &out_def2, &out_def3,
+					    &dst_bpp);
+		if (ret)
+			return ret;
+		ret = bcm7429_fb_validate_surf(par, op->src_offset,
+					       op->src_pitch, src_bpp,
+					       op->src_x, op->src_y,
+					       op->width, op->height,
+					       &src_pa, &src_start, &src_end);
+		if (ret)
+			return ret;
+		ret = bcm7429_fb_validate_surf(par, op->dst_offset,
+					       op->dst_pitch, dst_bpp,
+					       op->dst_x, op->dst_y,
+					       op->width, op->height,
+					       &dst_pa, &dst_start, &dst_end);
+		if (ret)
+			return ret;
+
+		rop = op->rop ? op->rop : 0xccU;
+		st->src_feeder_enable = 1U;
+		st->src_addr_0 = src_pa;
+		st->src_stride_0 = op->src_pitch;
+		st->src_fmt_def1 = src_def1;
+		st->src_fmt_def2 = src_def2;
+		st->src_fmt_def3 = src_def3;
+		st->src_w_alpha = 0x00ff00ffU;
+		st->src_const_color = 0xff000000U;
+
+		st->out_feeder_enable = 1U;
+		st->out_addr_0 = dst_pa;
+		st->out_stride_0 = op->dst_pitch;
+		st->out_fmt_def1 = out_def1;
+		st->out_fmt_def2 = out_def2;
+		st->out_fmt_def3 = out_def3;
+
+		st->blit_header = 0x00004000U;
+		st->blit_src_tl = ((u32)op->src_y << 16) | op->src_x;
+		st->blit_src_sz = sz_reg;
+		st->blit_dst_tl = dst_tl_reg;
+		st->blit_dst_sz = sz_reg;
+		st->blit_out_tl = dst_tl_reg;
+		st->blit_out_sz = sz_reg;
+		st->rop_op = rop;
+
+		if (bcm7429_rop_uses_dst(rop)) {
+			st->dst_feeder_enable = 1U;
+			st->dst_addr_0 = dst_pa;
+			st->dst_stride_0 = op->dst_pitch;
+			st->dst_fmt_def1 = out_def1;
+			st->dst_fmt_def2 = out_def2;
+			st->dst_fmt_def3 = out_def3;
+			st->dst_w_alpha = 0x00ff00ffU;
+			st->dst_const_color = 0xff000000U;
+		}
+
+		/* Reverse scan direction automatically for overlapping copies */
+		if (src_start < dst_end && dst_start < src_end) {
+			if (op->src_offset == op->dst_offset &&
+			    op->src_pitch == op->dst_pitch) {
+				if (op->dst_y > op->src_y)
+					ctrl |= M2MC_BLIT_CTRL_SRC_V_REV |
+						M2MC_BLIT_CTRL_OUT_V_REV;
+				if (op->dst_y == op->src_y && op->dst_x > op->src_x)
+					ctrl |= M2MC_BLIT_CTRL_SRC_H_REV |
+						M2MC_BLIT_CTRL_OUT_H_REV;
+			} else if (dst_start > src_start) {
+				ctrl |= M2MC_BLIT_CTRL_SRC_V_REV |
+					M2MC_BLIT_CTRL_OUT_V_REV |
+					M2MC_BLIT_CTRL_SRC_H_REV |
+					M2MC_BLIT_CTRL_OUT_H_REV;
+			}
+			if (st->dst_feeder_enable) {
+				if (ctrl & M2MC_BLIT_CTRL_OUT_V_REV)
+					ctrl |= M2MC_BLIT_CTRL_DST_V_REV;
+				if (ctrl & M2MC_BLIT_CTRL_OUT_H_REV)
+					ctrl |= M2MC_BLIT_CTRL_DST_H_REV;
+			}
+		}
+		st->blit_ctrl = ctrl;
+		return 0;
+	}
+
+	case BCM7429_OP_COMPOSITE: {
+		bool need_dst = true;
+
+		ret = bcm7429_m2mc_fmt_regs(op->dst_fmt, false, false,
+					    &dst_def1, &dst_def2, &dst_def3,
+					    &dst_bpp);
+		if (ret)
+			return ret;
+		ret = bcm7429_fb_validate_surf(par, op->dst_offset,
+					       op->dst_pitch, dst_bpp,
+					       op->dst_x, op->dst_y,
+					       op->width, op->height,
+					       &dst_pa, &dst_start, &dst_end);
+		if (ret)
+			return ret;
+
+		if (op->blend_op == BCM7429_BLEND_SOLID_OVER) {
+			st->src_feeder_enable = 1U;
+			st->src_addr_0 = bcm7429_m2mc_dummy_pa();
+			st->src_stride_0 = 0U;
+			st->src_fmt_def1 = 0x00051000U;
+			st->src_fmt_def2 = 0U;
+			st->src_fmt_def3 = 0x00211e00U;
+			st->src_w_alpha = (op->color >> 24) & 0xffU;
+			st->src_const_color = op->color;
+			st->blit_src_tl = 0U;
+		} else {
+			if (op->blend_op == BCM7429_BLEND_SOLID_MASK_A8 &&
+			    op->src_fmt != BCM7429_PIXFMT_A8)
+				return -EINVAL;
+
+			ret = bcm7429_m2mc_fmt_regs(op->src_fmt, true, false,
+						    &src_def1, &src_def2, &src_def3,
+						    &src_bpp);
+			if (ret)
+				return ret;
+			ret = bcm7429_fb_validate_surf(par, op->src_offset,
+						       op->src_pitch, src_bpp,
+						       op->src_x, op->src_y,
+						       op->width, op->height,
+						       &src_pa, &src_start, &src_end);
+			if (ret)
+				return ret;
+
+			st->src_feeder_enable = 1U;
+			st->src_addr_0 = src_pa;
+			st->src_stride_0 = op->src_pitch;
+			st->src_fmt_def1 = src_def1;
+			st->src_fmt_def2 = src_def2;
+			st->src_fmt_def3 = src_def3;
+			st->src_w_alpha = 0x00ff00ffU;
+			st->src_const_color = (op->blend_op == BCM7429_BLEND_SOLID_MASK_A8) ?
+					      (op->color | 0xff000000U) : 0xff000000U;
+			st->blit_src_tl = ((u32)op->src_y << 16) | op->src_x;
+		}
+
+		switch (op->blend_op) {
+		case BCM7429_BLEND_SRC:
+			need_dst = false;
+			st->blend_color_op = M2MC_BLEND_OP(M2MC_BF_SRC_COLOR,
+							   M2MC_BF_ONE,
+							   0, 0, 0, 0, 0);
+			st->blend_alpha_op = M2MC_BLEND_OP(M2MC_BF_SRC_ALPHA,
+							   M2MC_BF_ONE,
+							   0, 0, 0, 0, 0);
+			break;
+		case BCM7429_BLEND_OVER:
+		case BCM7429_BLEND_SOLID_OVER:
+			st->blend_color_op = M2MC_BLEND_OP(M2MC_BF_SRC_COLOR,
+							   M2MC_BF_ONE,
+							   0,
+							   M2MC_BF_DST_COLOR,
+							   M2MC_BF_INV_SRC_ALPHA,
+							   0, 0);
+			st->blend_alpha_op = M2MC_BLEND_OP(M2MC_BF_SRC_ALPHA,
+							   M2MC_BF_ONE,
+							   0,
+							   M2MC_BF_DST_ALPHA,
+							   M2MC_BF_INV_SRC_ALPHA,
+							   0, 0);
+			break;
+		case BCM7429_BLEND_OVER_STRAIGHT:
+		case BCM7429_BLEND_SOLID_MASK_A8:
+			st->blend_color_op = M2MC_BLEND_OP(M2MC_BF_SRC_COLOR,
+							   M2MC_BF_SRC_ALPHA,
+							   0,
+							   M2MC_BF_DST_COLOR,
+							   M2MC_BF_INV_SRC_ALPHA,
+							   0, 0);
+			st->blend_alpha_op = M2MC_BLEND_OP(M2MC_BF_SRC_ALPHA,
+							   M2MC_BF_ONE,
+							   0,
+							   M2MC_BF_DST_ALPHA,
+							   M2MC_BF_INV_SRC_ALPHA,
+							   0, 0);
+			break;
+		case BCM7429_BLEND_ADD:
+			st->blend_color_op = M2MC_BLEND_OP(M2MC_BF_SRC_COLOR,
+							   M2MC_BF_ONE,
+							   0,
+							   M2MC_BF_DST_COLOR,
+							   M2MC_BF_ONE,
+							   0, 0);
+			st->blend_alpha_op = M2MC_BLEND_OP(M2MC_BF_SRC_ALPHA,
+							   M2MC_BF_ONE,
+							   0,
+							   M2MC_BF_DST_ALPHA,
+							   M2MC_BF_ONE,
+							   0, 0);
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		if (need_dst) {
+			st->dst_feeder_enable = 1U;
+			st->dst_addr_0 = dst_pa;
+			st->dst_stride_0 = op->dst_pitch;
+			st->dst_fmt_def1 = dst_def1;
+			st->dst_fmt_def2 = dst_def2;
+			st->dst_fmt_def3 = dst_def3;
+			st->dst_w_alpha = 0x00ff00ffU;
+			st->dst_const_color = 0xff000000U;
+		}
+
+		st->out_feeder_enable = 1U;
+		st->out_addr_0 = dst_pa;
+		st->out_stride_0 = op->dst_pitch;
+		st->out_fmt_def1 = dst_def1;
+		st->out_fmt_def2 = dst_def2;
+		st->out_fmt_def3 = dst_def3;
+
+		st->blit_header = 0x00004000U;
+		st->blit_src_sz = sz_reg;
+		st->blit_dst_tl = dst_tl_reg;
+		st->blit_dst_sz = sz_reg;
+		st->blit_out_tl = dst_tl_reg;
+		st->blit_out_sz = sz_reg;
+		st->rop_op = 0xccU;
+		return 0;
+	}
+
+	default:
+		return -EINVAL;
+	}
+}
+
+static int bcm7429_fb_cache_sync_ioctl(struct bcm7429_fb_par *par,
+				       const struct bcm7429_fb_cache_sync *s)
+{
+	unsigned long row_bytes, span;
+	u32 y;
+
+	if (s->flags > BCM7429_SYNC_WBACK_INV)
+		return -EINVAL;
+
+	WRITE_ONCE(par->explicit_flush, true);
+
+	if (par->map_mode == BCM7429_MAP_UC) {
+		wmb();
+		return 0;
+	}
+
+	/* Flat byte range (pitch == 0): width == 0 means full VRAM */
+	if (s->pitch == 0U) {
+		if (s->width == 0U) {
+			bcm7429_fb_flush_range(par, 0, par->vram_size);
+			return 0;
+		}
+		if (s->offset >= par->vram_size)
+			return -EINVAL;
+		bcm7429_fb_flush_range(par, s->offset, s->width);
+		return 0;
+	}
+
+	if (!s->width || !s->height)
+		return 0;
+	if (s->bpp != 1U && s->bpp != 2U && s->bpp != 4U)
+		return -EINVAL;
+	if ((u64)(s->x + s->width) * s->bpp > s->pitch)
+		return -EINVAL;
+	if ((u64)s->offset + (u64)(s->y + s->height - 1U) * s->pitch +
+	    (u64)(s->x + s->width) * s->bpp > par->vram_size)
+		return -EINVAL;
+
+	/*
+	 * Note: bcm7429_fb_flush_range() uses MIPS dma_cache_wback_inv(), which
+	 * cleanly handles both CPU->M2MC writebacks and M2MC->CPU invalidations
+	 * without discarding unrelated dirty pixels sharing unaligned 128B L2 lines.
+	 */
+	row_bytes = (unsigned long)s->width * s->bpp;
+	if ((unsigned long)s->height * row_bytes >= BCM7429_SCACHE_FULL_THRESH) {
+		bcm7429_fb_flush_range(par, 0, par->vram_size);
+		return 0;
+	}
+
+	if (row_bytes * 2UL >= s->pitch) {
+		span = (unsigned long)s->height * s->pitch;
+		bcm7429_fb_flush_range(par,
+				       (unsigned long)s->offset +
+				       (unsigned long)s->y * s->pitch,
+				       span);
+		return 0;
+	}
+
+	for (y = 0; y < s->height; y++) {
+		unsigned long off = (unsigned long)s->offset +
+				    (unsigned long)(s->y + y) * s->pitch +
+				    (unsigned long)s->x * s->bpp;
+		bcm7429_fb_flush_range(par, off, row_bytes);
+	}
+	return 0;
+}
+
+static int bcm7429_fb_blit_batch_ioctl(struct bcm7429_fb_par *par,
+				       const struct bcm7429_fb_blit_batch *batch)
+{
+	unsigned int i;
+	int ret;
+
+	if (!bcm7429_m2mc_ready())
+		return -ENODEV;
+	if (batch->flags || !batch->count ||
+	    batch->count > BCM7429_M2MC_MAX_BATCH || !batch->ops_ptr)
+		return -EINVAL;
+
+	WRITE_ONCE(par->explicit_flush, true);
+
+	mutex_lock(&par->blit_lock);
+	if (!par->m2mc_pkts) {
+		par->m2mc_pkts = kcalloc(BCM7429_M2MC_MAX_BATCH,
+					 sizeof(*par->m2mc_pkts), GFP_KERNEL);
+		if (!par->m2mc_pkts) {
+			mutex_unlock(&par->blit_lock);
+			return -ENOMEM;
+		}
+	}
+	if (!par->m2mc_ops) {
+		par->m2mc_ops = kcalloc(BCM7429_M2MC_MAX_BATCH,
+					sizeof(*par->m2mc_ops), GFP_KERNEL);
+		if (!par->m2mc_ops) {
+			mutex_unlock(&par->blit_lock);
+			return -ENOMEM;
+		}
+	}
+
+	if (copy_from_user(par->m2mc_ops,
+			   (const void __user *)(uintptr_t)batch->ops_ptr,
+			   batch->count * sizeof(*par->m2mc_ops))) {
+		mutex_unlock(&par->blit_lock);
+		return -EFAULT;
+	}
+
+	for (i = 0; i < batch->count; i++) {
+		ret = bcm7429_fb_encode_blit_op(par, &par->m2mc_ops[i],
+						&par->m2mc_pkts[i]);
+		if (ret) {
+			mutex_unlock(&par->blit_lock);
+			return ret;
+		}
+	}
+
+	ret = bcm7429_m2mc_submit_packets(par->m2mc_pkts, batch->count);
+	mutex_unlock(&par->blit_lock);
+	return ret;
+}
+
 static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 			    unsigned long arg)
 {
@@ -1427,6 +1938,40 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 		bcm7429_fb_flush_rect(info, r.x, r.y, r.width, r.height);
 		return 0;
 	}
+	case BCM7429_FB_CACHE_SYNC: {
+		struct bcm7429_fb_cache_sync s;
+
+		if (copy_from_user(&s, argp, sizeof(s)))
+			return -EFAULT;
+		return bcm7429_fb_cache_sync_ioctl(par, &s);
+	}
+	case BCM7429_FB_BLIT_BATCH: {
+		struct bcm7429_fb_blit_batch batch;
+
+		if (copy_from_user(&batch, argp, sizeof(batch)))
+			return -EFAULT;
+		return bcm7429_fb_blit_batch_ioctl(par, &batch);
+	}
+	case BCM7429_FB_GET_CAPS: {
+		struct bcm7429_fb_caps caps;
+
+		memset(&caps, 0, sizeof(caps));
+		caps.version = 1U;
+		if (bcm7429_m2mc_ready())
+			caps.caps |= BCM7429_FB_CAP_M2MC |
+				     BCM7429_FB_CAP_COMPOSITE |
+				     BCM7429_FB_CAP_SOLID_MASK_A8;
+		if (par->map_mode == BCM7429_MAP_CACHED)
+			caps.caps |= BCM7429_FB_CAP_CACHED_VRAM;
+		caps.vram_size = (u32)par->vram_size;
+		caps.front_size = info->fix.line_length * info->var.yres;
+		caps.max_batch_ops = BCM7429_M2MC_MAX_BATCH;
+		caps.cache_line_size = BCM7429_SCACHE_LINE_SZ;
+
+		if (copy_to_user(argp, &caps, sizeof(caps)))
+			return -EFAULT;
+		return 0;
+	}
 	default:
 		return -ENOTTY;
 	}
@@ -1542,6 +2087,7 @@ static int bcm7429_fb_probe(struct platform_device *pdev)
 
 	par = info->par;
 	mutex_init(&par->mode_lock);
+	mutex_init(&par->blit_lock);
 	spin_lock_init(&par->rul_lock);
 	INIT_DELAYED_WORK(&par->mmap_flush_work, bcm7429_mmap_flush_work_fn);
 
@@ -1659,6 +2205,8 @@ static void bcm7429_fb_remove(struct platform_device *pdev)
 		WRITE_ONCE(par->mmap_active, false);
 		cancel_delayed_work_sync(&par->mmap_flush_work);
 		unregister_framebuffer(info);
+		kfree(par->m2mc_pkts);
+		kfree(par->m2mc_ops);
 		if (info->screen_base)
 			iounmap(info->screen_base);
 		framebuffer_release(info);
