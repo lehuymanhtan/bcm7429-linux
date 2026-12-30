@@ -1864,8 +1864,8 @@ static void bcm7429_m2mc_solve_stripes(u32 src_w, u32 dst_w, u32 h_step,
 	ovl_q16 = ovl << 16;
 	max_rem_dst = 0x00400000U / h_step;
 
-	while (out_sw >= 3U) {
-		u32 n_in, n_out, rem_dst, rem_in, lim_dst;
+	while (out_sw >= 8U) {
+		u32 n_in, n_out, rem_dst, rem_in;
 
 		in_sw = (u32)(((u64)out_sw * h_step) >> 4);
 		if (!in_sw)
@@ -1879,10 +1879,16 @@ static void bcm7429_m2mc_solve_stripes(u32 src_w, u32 dst_w, u32 h_step,
 		}
 
 		rem_dst = dst_w % out_sw;
-		lim_dst = out_sw - max_rem_dst - 1U;
-		if (rem_dst < 4U || rem_dst >= lim_dst) {
-			out_sw -= 2U;
-			continue;
+		if (rem_dst != 0U) {
+			if (rem_dst < 4U) {
+				out_sw -= 2U;
+				continue;
+			}
+			if (out_sw > max_rem_dst + 1U &&
+			    rem_dst >= out_sw - max_rem_dst - 1U) {
+				out_sw -= 2U;
+				continue;
+			}
 		}
 
 		rem_in = src_q16 % in_sw;
@@ -1893,6 +1899,9 @@ static void bcm7429_m2mc_solve_stripes(u32 src_w, u32 dst_w, u32 h_step,
 
 		break;
 	}
+
+	if (out_sw < 8U)
+		out_sw = min_t(u32, dst_w & ~1U, 112U);
 
 	in_sw = (u32)(((u64)out_sw * h_step) >> 4);
 	*out_ovl = ovl;
@@ -2019,12 +2028,16 @@ static int bcm7429_fb_yuv_blit_ioctl(struct bcm7429_fb_par *par,
 	st0->src_const_color = 0xff000000U;
 
 	if (is_nv) {
+		/*
+		 * Linear little-endian NV12/NV21 uses M2MC surface type 0
+		 * (type 7 / type 15 read 32-bit big-endian words for AVD0).
+		 */
 		st0->src_addr_1 = uv_pa;
 		st0->src_stride_1 = req->uv_pitch;
-		st0->src_fmt_def1 = 0x00070800U;
+		st0->src_fmt_def1 = 0x00000800U;
 		st0->src_fmt_def2 = 0U;
 		st0->src_fmt_def3 = 0x00211600U;
-		st0->src1_fmt_def1 = 0x00070088U;
+		st0->src1_fmt_def1 = 0x00000088U;
 		st0->src1_fmt_def2 = (req->src_fmt == BCM7429_PIXFMT_NV12) ?
 				     0x00000008U : 0x00000800U;
 		st0->src1_fmt_def3 = 0x00211800U;

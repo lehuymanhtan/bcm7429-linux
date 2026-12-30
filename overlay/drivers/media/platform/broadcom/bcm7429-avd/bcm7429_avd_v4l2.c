@@ -505,7 +505,9 @@ static void bcm7429_avd_worker(struct work_struct *work)
 		else if (!ctx->drc_pending &&
 			 (ctx->frames_in_flight > 0 ||
 			  !bcm7429_avd_rave_itb_caught_up(dev)) &&
-			 (vb2_is_streaming(dst_vq) || ctx->src_disp_w == 0))
+			 ((vb2_is_streaming(dst_vq) &&
+			   v4l2_m2m_num_dst_bufs_ready(m2m_ctx) > 0) ||
+			  ctx->src_disp_w == 0))
 			need_resched = true;
 		else if (!ctx->drc_pending && ctx->pending_ppb_pa &&
 			 vb2_is_streaming(dst_vq) &&
@@ -535,9 +537,14 @@ static void bcm7429_avd_device_run(void *priv)
 
 static int bcm7429_avd_job_ready(void *priv)
 {
-	struct bcm7429_avd_ctx *ctx = priv;
-
-	return !READ_ONCE(ctx->stopping);
+	/*
+	 * Decode execution is driven asynchronously by dev->worker from
+	 * buf_queue, start_streaming, and decoder_cmd. Returning 1 here with
+	 * buffered queues + immediate v4l2_m2m_job_finish() would spin
+	 * v4l2_m2m_device_run_work on system_wq at 100% CPU even when paused.
+	 */
+	(void)priv;
+	return 0;
 }
 
 static const struct v4l2_m2m_ops bcm7429_avd_m2m_ops = {
