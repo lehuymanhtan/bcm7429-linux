@@ -24,6 +24,7 @@
 #include <linux/errno.h>
 #include <linux/fb.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -104,7 +105,9 @@ struct bcm7429_fb_par {
 	bool video_active;
 	bool mfd0_active;
 	bool mmap_active;		/* Userspace has mmap()'d /dev/fb0 */
-	bool explicit_flip;		/* Userspace uses PAN_DISPLAY / FLIP_BUFFER */
+	bool has_flipped;		/* True after a non-zero offset page flip */
+	unsigned long last_flip_jiffies;/* Timestamp of last explicit page flip */
+	u64 last_scanout_off;		/* Last scanout offset programmed via pan/flip */
 	int fb_openers;			/* Userspace open count (user != 0) */
 	struct delayed_work mmap_flush_work;
 	struct bcm7429_fb_video_cfg active_cfg;
@@ -248,12 +251,11 @@ static void bcm7429_schedule_mmap_flush(struct bcm7429_fb_par *par)
 		return;
 	if (READ_ONCE(par->fb_openers) <= 0 || !READ_ONCE(par->mmap_active))
 		return;
-	if (READ_ONCE(par->video_active) || READ_ONCE(par->mfd0_active) ||
-	    READ_ONCE(par->explicit_flip))
+	if (READ_ONCE(par->video_active) || READ_ONCE(par->mfd0_active))
 		return;
 
 	delay = max_t(unsigned long, 1UL,
-		      DIV_ROUND_UP(HZ, clamp_t(unsigned int, hz, 1U, 60U)));
+		      HZ / clamp_t(unsigned int, hz, 1U, 60U));
 	schedule_delayed_work(&par->mmap_flush_work, delay);
 }
 
@@ -263,11 +265,27 @@ static void bcm7429_mmap_flush_work_fn(struct work_struct *work)
 		container_of(to_delayed_work(work), struct bcm7429_fb_par,
 			     mmap_flush_work);
 
+	if (par->map_mode == BCM7429_MAP_UC || !READ_ONCE(mmap_flush_hz))
+		return;
 	if (READ_ONCE(par->fb_openers) <= 0 || !READ_ONCE(par->mmap_active))
 		return;
-	if (READ_ONCE(par->video_active) || READ_ONCE(par->mfd0_active) ||
-	    READ_ONCE(par->explicit_flip))
+	if (READ_ONCE(par->video_active) || READ_ONCE(par->mfd0_active))
 		return;
+
+	/*
+	 * If a double-buffered RGB client is actively page-flipping to
+	 * different offsets via FBIOPAN_DISPLAY, back off briefly to avoid
+	 * redundant L2 flushes, then re-check so single-buffered drawing
+	 * resumes seamlessly if flipping stops.
+	 */
+	if (READ_ONCE(par->has_flipped)) {
+		if (time_before(jiffies, READ_ONCE(par->last_flip_jiffies) + HZ / 2)) {
+			schedule_delayed_work(&par->mmap_flush_work,
+					      max_t(unsigned long, 1UL, HZ / 4));
+			return;
+		}
+		WRITE_ONCE(par->has_flipped, false);
+	}
 
 	bcm7429_fb_flush_range(par, 0, par->vram_size);
 	bcm7429_schedule_mmap_flush(par);
@@ -970,8 +988,10 @@ static void bcm7429_restore_console_locked(struct fb_info *info)
 		off = 0;
 	scanout_pa = (u32)par->fb_phys + (u32)off;
 	bcm7429_commit_plane_rul(par, &cfg, scanout_pa);
+	par->last_scanout_off = off;
 	par->video_active = false;
 	par->mfd0_active = false;
+	bcm7429_schedule_mmap_flush(par);
 }
 
 static inline void bcm7429_update_src_start_locked(struct bcm7429_fb_par *par,
@@ -1005,7 +1025,8 @@ static int bcm7429_fb_release(struct fb_info *info, int user)
 			par->fb_openers--;
 		if (par->fb_openers == 0) {
 			WRITE_ONCE(par->mmap_active, false);
-			WRITE_ONCE(par->explicit_flip, false);
+			WRITE_ONCE(par->has_flipped, false);
+			par->last_scanout_off = 0;
 			cancel_delayed_work_sync(&par->mmap_flush_work);
 			bcm7429_fb_flush_range(par, 0, par->vram_size);
 			if (par->video_active || par->mfd0_active)
@@ -1173,8 +1194,11 @@ static int bcm7429_fb_set_par(struct fb_info *info)
 			bcm7429_hw_modeset(par, want_1080p, &cfg, scanout_pa);
 		else
 			bcm7429_commit_plane_rul(par, &cfg, scanout_pa);
+		par->last_scanout_off = (u64)info->var.yoffset * pitch +
+					(u64)info->var.xoffset * 4U;
 		par->video_active = false;
 		par->mfd0_active = false;
+		bcm7429_schedule_mmap_flush(par);
 	}
 
 out:
@@ -1218,10 +1242,20 @@ static int bcm7429_fb_pan_display(struct fb_var_screeninfo *var,
 	}
 
 	if (READ_ONCE(par->mmap_active) || par->video_active) {
-		WRITE_ONCE(par->explicit_flip, true);
+		/*
+		 * Only mark active page-flipping when the scanout offset
+		 * actually changes; single-buffered users like Xorg fbdev
+		 * call FBIOPAN_DISPLAY(0, 0) once during init/VT-enter and
+		 * still rely on periodic L2 flushing afterwards.
+		 */
+		if (offset != par->last_scanout_off) {
+			WRITE_ONCE(par->last_flip_jiffies, jiffies);
+			WRITE_ONCE(par->has_flipped, true);
+		}
 		bcm7429_fb_flush_range(par, (unsigned long)offset,
 				       (unsigned long)flush_len);
 	}
+	par->last_scanout_off = offset;
 	bcm7429_update_src_start_locked(par, (u32)par->fb_phys + (u32)offset);
 
 out_unlock:
@@ -1286,7 +1320,9 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 				offset = flip.buf_index * par->active_cfg.out_buf_size;
 		}
 		if (!ret) {
-			WRITE_ONCE(par->explicit_flip, true);
+			WRITE_ONCE(par->last_flip_jiffies, jiffies);
+			WRITE_ONCE(par->has_flipped, true);
+			par->last_scanout_off = offset;
 			bcm7429_fb_flush_range(par, offset,
 					       par->active_cfg.out_buf_size);
 			bcm7429_update_src_start_locked(par, (u32)par->fb_phys + offset);
