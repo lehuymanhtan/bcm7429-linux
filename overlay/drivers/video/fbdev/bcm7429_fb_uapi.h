@@ -74,11 +74,20 @@ struct bcm7429_fb_mfd0_flip {
 	__u32 chroma_stripe_h;	/* 0 = keep current */
 };
 
+/* Flush dirty L1+L2 cache lines for a single VRAM rectangle (0x0 = full VRAM) */
+struct bcm7429_fb_flush_rect {
+	__u32 x;		/* Left X in pixels */
+	__u32 y;		/* Top Y in pixels */
+	__u32 width;		/* Width in pixels (0 = full VRAM flush) */
+	__u32 height;		/* Height in pixels (0 = full VRAM flush) */
+};
+
 #define BCM7429_FB_SET_VIDEO_MODE	_IOWR('B', 0x01, struct bcm7429_fb_video_cfg)
 #define BCM7429_FB_RESET_CONSOLE_MODE	_IO('B', 0x02)
 #define BCM7429_FB_FLIP_BUFFER		_IOW('B', 0x03, struct bcm7429_fb_flip)
 #define BCM7429_FB_GET_VIDEO_MODE	_IOR('B', 0x04, struct bcm7429_fb_video_cfg)
 #define BCM7429_FB_SET_MFD0_VIDEO	_IOWR('B', 0x05, struct bcm7429_fb_mfd0_cfg)
 #define BCM7429_FB_FLIP_MFD0		_IOW('B', 0x06, struct bcm7429_fb_mfd0_flip)
+#define BCM7429_FB_FLUSH_RECT		_IOW('B', 0x07, struct bcm7429_fb_flush_rect)
 
 #endif /* _BCM7429_FB_UAPI_H */

@@ -105,6 +105,7 @@ struct bcm7429_fb_par {
 	bool video_active;
 	bool mfd0_active;
 	bool mmap_active;		/* Userspace has mmap()'d /dev/fb0 */
+	bool explicit_flush;		/* Client manages L2 flushes via FLUSH_RECT */
 	bool has_flipped;		/* True after a non-zero offset page flip */
 	unsigned long last_flip_jiffies;/* Timestamp of last explicit page flip */
 	u64 last_scanout_off;		/* Last scanout offset programmed via pan/flip */
@@ -251,7 +252,8 @@ static void bcm7429_schedule_mmap_flush(struct bcm7429_fb_par *par)
 		return;
 	if (READ_ONCE(par->fb_openers) <= 0 || !READ_ONCE(par->mmap_active))
 		return;
-	if (READ_ONCE(par->video_active) || READ_ONCE(par->mfd0_active))
+	if (READ_ONCE(par->video_active) || READ_ONCE(par->mfd0_active) ||
+	    READ_ONCE(par->explicit_flush))
 		return;
 
 	delay = max_t(unsigned long, 1UL,
@@ -269,7 +271,8 @@ static void bcm7429_mmap_flush_work_fn(struct work_struct *work)
 		return;
 	if (READ_ONCE(par->fb_openers) <= 0 || !READ_ONCE(par->mmap_active))
 		return;
-	if (READ_ONCE(par->video_active) || READ_ONCE(par->mfd0_active))
+	if (READ_ONCE(par->video_active) || READ_ONCE(par->mfd0_active) ||
+	    READ_ONCE(par->explicit_flush))
 		return;
 
 	/*
@@ -1025,6 +1028,7 @@ static int bcm7429_fb_release(struct fb_info *info, int user)
 			par->fb_openers--;
 		if (par->fb_openers == 0) {
 			WRITE_ONCE(par->mmap_active, false);
+			WRITE_ONCE(par->explicit_flush, false);
 			WRITE_ONCE(par->has_flipped, false);
 			par->last_scanout_off = 0;
 			cancel_delayed_work_sync(&par->mmap_flush_work);
@@ -1396,6 +1400,32 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 		}
 		mutex_unlock(&par->mode_lock);
 		return ret;
+	}
+	case BCM7429_FB_FLUSH_RECT: {
+		struct bcm7429_fb_flush_rect r;
+		u32 max_w, max_h;
+
+		if (copy_from_user(&r, argp, sizeof(r)))
+			return -EFAULT;
+
+		WRITE_ONCE(par->explicit_flush, true);
+
+		if (r.width == 0 || r.height == 0) {
+			bcm7429_fb_flush_range(par, 0, par->vram_size);
+			return 0;
+		}
+
+		max_w = info->var.xres_virtual ? info->var.xres_virtual : info->var.xres;
+		max_h = info->var.yres_virtual ? info->var.yres_virtual : info->var.yres;
+		if (r.x >= max_w || r.y >= max_h)
+			return 0;
+		if (r.width > max_w - r.x)
+			r.width = max_w - r.x;
+		if (r.height > max_h - r.y)
+			r.height = max_h - r.y;
+
+		bcm7429_fb_flush_rect(info, r.x, r.y, r.width, r.height);
+		return 0;
 	}
 	default:
 		return -ENOTTY;
