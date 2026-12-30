@@ -16,19 +16,23 @@
  *                   V4L2_PIX_FMT_YUYV
  */
 
+#include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/videodev2.h>
+#include <linux/vmalloc.h>
 
 #ifdef CONFIG_MIPS
 #include <asm/addrspace.h>
@@ -39,6 +43,7 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-memops.h>
 #include <media/videobuf2-vmalloc.h>
 
 #include "bcm7429_avd.h"
@@ -429,13 +434,17 @@ static void bcm7429_avd_worker(struct work_struct *work)
 		if (dst_va &&
 		    vb2_plane_size(&dst_buf->vb2_buf, 0) >=
 		    ctx->cap_fmt.plane_fmt[0].sizeimage) {
+			dma_addr_t *p_pa = vb2_plane_cookie(&dst_buf->vb2_buf, 0);
+			dma_addr_t dst_pa = p_pa ? *p_pa : 0;
+
 			bcm7429_avd_detile_frame(dev, luma_pa, chroma_pa,
 						 luma_sh, chroma_sh,
 						 crop_x, crop_y,
 						 disp_w, disp_h,
 						 ctx->cap_fmt.pixelformat,
-						 dst_va,
-						 ctx->cap_fmt.plane_fmt[0].bytesperline);
+						 dst_va, dst_pa,
+						 ctx->cap_fmt.plane_fmt[0].bytesperline,
+						 ctx->cap_fmt.plane_fmt[0].sizeimage);
 			vb2_set_plane_payload(&dst_buf->vb2_buf, 0,
 					      ctx->cap_fmt.plane_fmt[0].sizeimage);
 		} else {
@@ -551,8 +560,8 @@ static int bcm7429_avd_queue_setup(struct vb2_queue *vq,
 			*nbuffers = 2;
 	} else {
 		expected_sz = ctx->cap_fmt.plane_fmt[0].sizeimage;
-		if (*nbuffers < AVD_MIN_CAPTURE_BUFS)
-			*nbuffers = AVD_MIN_CAPTURE_BUFS;
+		*nbuffers = clamp_t(unsigned int, *nbuffers,
+				    AVD_MIN_CAPTURE_BUFS, 8U);
 	}
 
 	if (*nplanes) {
@@ -733,6 +742,137 @@ static const struct vb2_ops bcm7429_avd_vb2_ops = {
 	.wait_finish     = vb2_ops_wait_finish,
 };
 
+/*
+ * Cached physically-contiguous capture buffer allocator (zero-copy M2MC DMA).
+ *
+ * Allocates cached lowmem pages from DMA_CMA via dma_alloc_noncoherent() so
+ * M2MC writes directly into the V4L2 CAPTURE buffer PA while userspace mmap()
+ * reads at full cached DDR bandwidth (~800 MB/s). Transparently falls back to
+ * vmalloc_user() (with M2MC avd_mem staging) if CMA is unavailable.
+ */
+struct bcm7429_avd_cap_buf {
+	struct device *dev;
+	void *vaddr;
+	dma_addr_t dma_addr;
+	unsigned long size;
+	bool is_contig;
+	refcount_t refcount;
+	struct vb2_vmarea_handler handler;
+};
+
+static void avd_cap_put(void *buf_priv)
+{
+	struct bcm7429_avd_cap_buf *buf = buf_priv;
+
+	if (!refcount_dec_and_test(&buf->refcount))
+		return;
+
+	if (buf->is_contig)
+		dma_free_noncoherent(buf->dev, buf->size, buf->vaddr,
+				     buf->dma_addr, DMA_FROM_DEVICE);
+	else
+		vfree(buf->vaddr);
+
+	put_device(buf->dev);
+	kfree(buf);
+}
+
+static void *avd_cap_alloc(struct vb2_buffer *vb, struct device *dev,
+			   unsigned long size)
+{
+	struct bcm7429_avd_cap_buf *buf;
+	unsigned long alloc_sz = PAGE_ALIGN(size);
+
+	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+	if (!buf)
+		return ERR_PTR(-ENOMEM);
+
+	buf->dev = get_device(dev);
+	buf->size = alloc_sz;
+
+	buf->vaddr = dma_alloc_noncoherent(dev, alloc_sz, &buf->dma_addr,
+					   DMA_FROM_DEVICE,
+					   GFP_KERNEL | __GFP_NOWARN);
+	if (buf->vaddr) {
+		buf->is_contig = true;
+	} else {
+		buf->dma_addr = 0;
+		buf->vaddr = vmalloc_user(alloc_sz);
+		if (!buf->vaddr) {
+			put_device(buf->dev);
+			kfree(buf);
+			return ERR_PTR(-ENOMEM);
+		}
+	}
+
+	buf->handler.refcount = &buf->refcount;
+	buf->handler.put = avd_cap_put;
+	buf->handler.arg = buf;
+	refcount_set(&buf->refcount, 1);
+	return buf;
+}
+
+static void *avd_cap_cookie(struct vb2_buffer *vb, void *buf_priv)
+{
+	struct bcm7429_avd_cap_buf *buf = buf_priv;
+
+	return &buf->dma_addr;
+}
+
+static void *avd_cap_vaddr(struct vb2_buffer *vb, void *buf_priv)
+{
+	struct bcm7429_avd_cap_buf *buf = buf_priv;
+
+	return buf->vaddr;
+}
+
+static unsigned int avd_cap_num_users(void *buf_priv)
+{
+	struct bcm7429_avd_cap_buf *buf = buf_priv;
+
+	return refcount_read(&buf->refcount);
+}
+
+static int avd_cap_mmap(void *buf_priv, struct vm_area_struct *vma)
+{
+	struct bcm7429_avd_cap_buf *buf = buf_priv;
+	unsigned long usize = vma->vm_end - vma->vm_start;
+	int ret;
+
+	if (!buf)
+		return -EINVAL;
+
+	if (buf->is_contig) {
+		if (usize > buf->size)
+			return -EINVAL;
+		ret = remap_pfn_range(vma, vma->vm_start,
+				      buf->dma_addr >> PAGE_SHIFT,
+				      usize, vma->vm_page_prot);
+		if (ret)
+			return ret;
+		vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	} else {
+		ret = remap_vmalloc_range(vma, buf->vaddr, 0);
+		if (ret)
+			return ret;
+		vm_flags_set(vma, VM_DONTEXPAND);
+	}
+
+	vma->vm_private_data = &buf->handler;
+	vma->vm_ops = &vb2_common_vm_ops;
+	vma->vm_ops->open(vma);
+	return 0;
+}
+
+static const struct vb2_mem_ops bcm7429_avd_cap_memops = {
+	.alloc     = avd_cap_alloc,
+	.put       = avd_cap_put,
+	.cookie    = avd_cap_cookie,
+	.vaddr     = avd_cap_vaddr,
+	.mmap      = avd_cap_mmap,
+	.num_users = avd_cap_num_users,
+};
+
 static int bcm7429_avd_queue_init(void *priv, struct vb2_queue *src_vq,
 				  struct vb2_queue *dst_vq)
 {
@@ -753,11 +893,11 @@ static int bcm7429_avd_queue_init(void *priv, struct vb2_queue *src_vq,
 		return ret;
 
 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	dst_vq->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
+	dst_vq->io_modes = VB2_MMAP;
 	dst_vq->drv_priv = ctx;
 	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 	dst_vq->ops = &bcm7429_avd_vb2_ops;
-	dst_vq->mem_ops = &vb2_vmalloc_memops;
+	dst_vq->mem_ops = &bcm7429_avd_cap_memops;
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->lock = &ctx->dev->dev_mutex;
 	dst_vq->dev = ctx->dev->dev;
@@ -1190,12 +1330,14 @@ static int bcm7429_avd_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	avd->dev = dev;
+	dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	mutex_init(&avd->dev_mutex);
 	mutex_init(&avd->hw_lock);
 	init_completion(&avd->mbx_done);
+	init_completion(&avd->m2mc_done);
 	INIT_DELAYED_WORK(&avd->worker, bcm7429_avd_worker);
 
-	/* 1. Map dedicated AVD0/SVD0 and XPT_RAVE MMIO regions */
+	/* 1. Map dedicated AVD0/SVD0, XPT_RAVE, and optional M2MC MMIO regions */
 	avd->avd_mmio = devm_platform_ioremap_resource_byname(pdev, "avd");
 	if (IS_ERR(avd->avd_mmio))
 		return dev_err_probe(dev, PTR_ERR(avd->avd_mmio),
@@ -1209,6 +1351,15 @@ static int bcm7429_avd_probe(struct platform_device *pdev)
 	if (IS_ERR(avd->rave_mmio))
 		return dev_err_probe(dev, PTR_ERR(avd->rave_mmio),
 				     "failed to map rave MMIO\n");
+
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "m2mc")) {
+		avd->m2mc_mmio = devm_platform_ioremap_resource_byname(pdev, "m2mc");
+		if (IS_ERR(avd->m2mc_mmio)) {
+			dev_warn(dev, "Failed to map m2mc MMIO (%ld); using CPU detiler\n",
+				 PTR_ERR(avd->m2mc_mmio));
+			avd->m2mc_mmio = NULL;
+		}
+	}
 
 	/* 2. Lookup shared SUN_TOP_CTRL syscon (or ioremap fallback) & CLKGEN */
 	avd->sun_regmap = syscon_regmap_lookup_by_phandle(dev->of_node,
@@ -1259,7 +1410,7 @@ static int bcm7429_avd_probe(struct platform_device *pdev)
 		return -ENOMEM;
 #endif
 
-	/* 4. Optional SVD0_0_CPU_INTR hardware IRQ (hwirq 37) */
+	/* 4. Optional SVD0_0_CPU_INTR (hwirq 37) and M2MC GFX_L2 (hwirq 19) IRQs */
 	avd->irq = platform_get_irq_optional(pdev, 0);
 	if (avd->irq > 0) {
 		ret = devm_request_irq(dev, avd->irq, bcm7429_avd_isr,
@@ -1269,6 +1420,21 @@ static int bcm7429_avd_probe(struct platform_device *pdev)
 				 avd->irq, ret);
 			avd->irq = 0;
 		}
+	}
+
+	if (avd->m2mc_mmio) {
+		avd->m2mc_irq = platform_get_irq_optional(pdev, 1);
+		if (avd->m2mc_irq > 0) {
+			ret = devm_request_irq(dev, avd->m2mc_irq,
+					       bcm7429_avd_m2mc_isr,
+					       IRQF_SHARED, "bcm7429-m2mc", avd);
+			if (ret) {
+				dev_warn(dev, "Failed to request M2MC IRQ %d (%d); using polling\n",
+					 avd->m2mc_irq, ret);
+				avd->m2mc_irq = 0;
+			}
+		}
+		bcm7429_avd_m2mc_init(avd);
 	}
 
 	/* 5. Create ordered workqueue & register V4L2 M2M video device */

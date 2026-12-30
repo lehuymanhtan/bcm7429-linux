@@ -165,7 +165,7 @@
 +
  static void __init bmips_init_cfe(void)
  {
-+	char cfe_buf[COMMAND_LINE_SIZE];
++	static char cfe_buf[COMMAND_LINE_SIZE] __initdata;
 +
  	cfe_seal = fw_arg3;
  

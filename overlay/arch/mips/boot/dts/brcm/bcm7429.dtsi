@@ -294,11 +294,13 @@
 
 		avd0: video-codec@0 {
 			compatible = "brcm,bcm7429-avd";
-			reg = <0x000000 0x180000>, <0x220000 0x004000>;
-			reg-names = "avd", "rave";
+			reg = <0x000000 0x180000>, <0x220000 0x004000>,
+			      <0x460000 0x005000>;
+			reg-names = "avd", "rave", "m2mc";
 			brcm,sun-top-ctrl = <&sun_top_ctrl>;
 			interrupt-parent = <&periph_intc>;
-			interrupts = <37>;
+			interrupts = <37>, <19>;
+			interrupt-names = "avd", "m2mc";
 			status = "disabled";
 		};
 	};

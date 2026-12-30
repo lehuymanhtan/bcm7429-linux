@@ -386,10 +386,13 @@ static void bcm7429_commit_plane_rul(struct bcm7429_fb_par *par,
 		fmt_def1 = 0x00048888U;
 		fmt_def2 = 0x08180010U;
 		break;
-	case BCM7429_PIXFMT_ARGB8888:
-	case BCM7429_PIXFMT_XRGB8888:
-	default: /* BPXL_eA8_R8_G8_B8 (0x07e48888): [B,G,R,A/X] */
+	case BCM7429_PIXFMT_ARGB8888: /* BPXL_eA8_R8_G8_B8 (0x07e48888): [B,G,R,A] */
 		fmt_def1 = 0x00008888U;
+		fmt_def2 = 0x18100800U;
+		break;
+	case BCM7429_PIXFMT_XRGB8888:
+	default: /* 32-bit W-alpha mode + W_ALPHA=0x00ff00ff: always opaque for any X byte */
+		fmt_def1 = 0x00018888U;
 		fmt_def2 = 0x18100800U;
 		break;
 	}
@@ -452,6 +455,7 @@ static void bcm7429_commit_plane_rul(struct bcm7429_fb_par *par,
 	RUL_EMIT(rul, k, 0x10641020U, 0x00000000U);
 	RUL_EMIT(rul, k, 0x10641024U, 0x00000000U);
 	RUL_EMIT(rul, k, 0x10641028U, 0x00000000U);
+	RUL_EMIT(rul, k, 0x1064102cU, 0x00ff00ffU); /* GFD_0_W_ALPHA: W1=0xff, W0=0xff */
 	RUL_EMIT(rul, k, 0x10641030U, 0x00000000U);
 	RUL_EMIT(rul, k, 0x10641034U, 0x00000000U);
 	RUL_EMIT(rul, k, 0x10641038U, 0x00000000U);
@@ -1218,10 +1222,44 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 	}
 }
 
+/*
+ * Flush the BMIPS5000 CCA=7 write-combine buffer after fbcon draw ops so
+ * small glyph/cursor writes are immediately visible to GFD_0 DMA scanout.
+ */
+static void bcm7429_fb_fillrect(struct fb_info *info,
+				const struct fb_fillrect *rect)
+{
+	cfb_fillrect(info, rect);
+	wmb();
+}
+
+static void bcm7429_fb_copyarea(struct fb_info *info,
+				const struct fb_copyarea *area)
+{
+	cfb_copyarea(info, area);
+	wmb();
+}
+
+static void bcm7429_fb_imageblit(struct fb_info *info,
+				 const struct fb_image *image)
+{
+	cfb_imageblit(info, image);
+	wmb();
+}
+
+static int bcm7429_fb_sync(struct fb_info *info)
+{
+	wmb();
+	return 0;
+}
+
 static const struct fb_ops bcm7429_fb_ops = {
 	.owner		= THIS_MODULE,
 	__FB_DEFAULT_IOMEM_OPS_RDWR,
-	__FB_DEFAULT_IOMEM_OPS_DRAW,
+	.fb_fillrect	= bcm7429_fb_fillrect,
+	.fb_copyarea	= bcm7429_fb_copyarea,
+	.fb_imageblit	= bcm7429_fb_imageblit,
+	.fb_sync	= bcm7429_fb_sync,
 	.fb_mmap	= bcm7429_fb_mmap,
 	.fb_open	= bcm7429_fb_open,
 	.fb_release	= bcm7429_fb_release,

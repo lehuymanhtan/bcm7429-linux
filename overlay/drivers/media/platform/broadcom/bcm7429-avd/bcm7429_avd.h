@@ -81,6 +81,12 @@
 #define AVD_CAB_MISC_OFF		0x03000000U /* 3 MB Direct-Mode (DM) for 1080p High L4.1 */
 #define AVD_CAB_MISC_SZ			0x00300000U
 
+/* M2MC 2D hardware destriping packet + fallback staging regions inside avd_mem */
+#define AVD_M2MC_PKT_OFF		0x03300000U /* 64 KB uncached pkt list + dummy CLUT */
+#define AVD_M2MC_DUMMY_OFF		0x03301000U /* 4 KB dummy CLUT / scratch page */
+#define AVD_M2MC_STAGE_OFF		0x03400000U /* 4.5 MB fallback staging for non-contig dst */
+#define AVD_M2MC_STAGE_SZ		0x00480000U
+
 /* Physical register bases (for ARC GISB config & shared CLKGEN/SUN fallback) */
 #define BCM7429_BREG_PHYS_BASE		0x10000000U
 #define BCM7429_SUN_PHYS_BASE		0x10404000U
@@ -93,9 +99,26 @@
 #define SUN_SW_INIT_0_CLEAR		0x031cU
 #define SUN_SW_INIT_SVD0_BIT		0x00001000U
 
-/* CLKGEN SVD0 clock gates */
+/* CLKGEN SVD0 & GFX/M2MC clock gates */
+#define CLKGEN_GFX_M2MC_CLKS		0x0340U
+#define CLKGEN_GFX_M2MC_SRAM		0x0358U
 #define CLKGEN_SVD0_PM_CTRL		0x0478U
 #define CLKGEN_SVD0_CLKS		0x046cU
+
+/* M2MC 2D Blitter + GFX_L2 + GFX_RGR offsets relative to 0x10460000 */
+#define M2MC_REVISION			0x0000U
+#define M2MC_LIST_CTRL			0x000cU
+#define M2MC_LIST_STATUS		0x0010U
+#define M2MC_LIST_FIRST_PKT		0x0014U
+#define M2MC_LIST_CURR_PKT		0x0018U
+#define M2MC_BLIT_STATUS		0x001cU
+#define M2MC_SW_RESET_WAIT		0x02b8U
+#define M2MC_GFX_L2_STATUS		0x3000U
+#define M2MC_GFX_L2_CLEAR		0x3008U
+#define M2MC_GFX_L2_MASK_SET		0x3010U
+#define M2MC_GFX_L2_MASK_CLEAR		0x3014U
+#define M2MC_GFX_L2_M2MC_BIT		BIT(0)
+#define M2MC_GFX_RGR_SW_RESET_0		0x4008U
 
 /* AVD0 / SVD0 register offsets relative to 0x10000000 */
 #define AVD_INTR2_CPU_STATUS		0x00000e00U
@@ -212,6 +235,7 @@ struct bcm7429_avd_dev {
 	/* MMIO regions */
 	void __iomem *avd_mmio;
 	void __iomem *rave_mmio;
+	void __iomem *m2mc_mmio;
 	void __iomem *clk_mmio;
 	struct regmap *sun_regmap;
 	void __iomem *sun_mmio;
@@ -223,9 +247,12 @@ struct bcm7429_avd_dev {
 	void *mem_cached;	/* KSEG0 cached mapping (CDB/ITB writes, NV12 reads) */
 	void __iomem *mem_uc;	/* KSEG1 uncached mapping (FW ELFs, MBOX, DQ/RQ, PPBs) */
 
-	/* Hardware IRQ (SVD0_0_CPU_INTR) */
+	/* Hardware IRQs (SVD0_0_CPU_INTR & GFX_L2 M2MC) */
 	int irq;
+	int m2mc_irq;
 	struct completion mbx_done;
+	struct completion m2mc_done;
+	bool m2mc_ready;
 
 	/* Locking: dev_mutex -> (cancel_delayed_work_sync) -> hw_lock */
 	struct mutex dev_mutex;
@@ -330,6 +357,8 @@ static inline void rave_wr(struct bcm7429_avd_dev *dev, u32 off, u32 val)
 
 /* bcm7429_avd_hw.c interface */
 irqreturn_t bcm7429_avd_isr(int irq, void *priv);
+irqreturn_t bcm7429_avd_m2mc_isr(int irq, void *priv);
+void bcm7429_avd_m2mc_init(struct bcm7429_avd_dev *dev);
 int bcm7429_avd_hw_ensure_booted(struct bcm7429_avd_dev *dev);
 int bcm7429_avd_hw_open_channel(struct bcm7429_avd_dev *dev);
 int bcm7429_avd_hw_start_channel(struct bcm7429_avd_dev *dev, u32 avd_proto);
@@ -359,6 +388,7 @@ void bcm7429_avd_detile_frame(struct bcm7429_avd_dev *dev,
 			      u32 luma_sh, u32 chroma_sh,
 			      u32 crop_x, u32 crop_y,
 			      u32 out_w, u32 out_h,
-			      u32 pixfmt, u8 *dst, u32 dst_bpl);
+			      u32 pixfmt, u8 *dst, dma_addr_t dst_pa,
+			      u32 dst_bpl, u32 dst_size);
 
 #endif /* _BCM7429_AVD_H_ */
