@@ -1298,10 +1298,10 @@ int bcm7429_avd_rave_feed_buf(struct bcm7429_avd_dev *dev,
 		case AVD_PROTO_H264: {
 			u8 nal_type = sc & 0x1fU;
 
-			if (nal_type >= 1 && nal_type <= 5) {
+			/* H.264 RBSP uses 00 00 03 EPB in all NAL units (SPS/PPS/SEI/slices) */
+			strip_epb = true;
+			if (nal_type >= 1 && nal_type <= 5)
 				is_pic_sc = true;
-				strip_epb = true;
-			}
 			break;
 		}
 		case AVD_PROTO_MPEG1:
@@ -1313,7 +1313,8 @@ int bcm7429_avd_rave_feed_buf(struct bcm7429_avd_dev *dev,
 			break;
 		case AVD_PROTO_VC1_AP:
 			is_pic_sc = (sc == 0x0dU || sc == 0x0cU);
-			strip_epb = (sc == 0x0dU || sc == 0x0cU || sc == 0x0bU);
+			strip_epb = (sc == 0x0fU || sc == 0x0eU ||
+				     sc == 0x0dU || sc == 0x0cU || sc == 0x0bU);
 			break;
 		default:
 			break;
