@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
 #include "bcm7429.dtsi"
 
 / {
@@ -58,6 +60,19 @@
 	hdmi-audio {
 		compatible = "brcm,bcm7429-audio";
 		status = "okay";
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led-status {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			/* SUN_GPIO Bank 2 bit 19 (gpio_079, CFE-muxed to GPIO) */
+			gpios = <&upg_gio 83 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "default-on";
+			default-state = "on";
+		};
 	};
 };
 
@@ -147,5 +162,13 @@
 
 &avd0 {
 	memory-region = <&avd_mem>;
+	status = "okay";
+};
+
+&upg_gio {
+	status = "okay";
+};
+
+&upg_gio_aon {
 	status = "okay";
 };

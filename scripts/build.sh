@@ -93,6 +93,8 @@ REQUIRED_SYMBOLS=(
     CONFIG_BCM7429_AVD_MEM
     CONFIG_VIDEO_BCM7429_AVD
     CONFIG_SND_BCM7429
+    CONFIG_GPIO_BRCMSTB
+    CONFIG_LEDS_GPIO
 )
 for sym in "${REQUIRED_SYMBOLS[@]}"; do
     if ! grep -q "^${sym}=y$" "$KBUILD_OUT/.config"; then

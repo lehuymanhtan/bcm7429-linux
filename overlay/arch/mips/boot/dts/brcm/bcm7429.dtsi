@@ -96,6 +96,24 @@
 			reg-names = "aon-ctrl", "aon-sram";
 		};
 
+		upg_gio: gpio@406500 {
+			compatible = "brcm,bcm7445-gpio", "brcm,brcmstb-gpio";
+			reg = <0x406500 0xa0>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			brcm,gpio-bank-widths = <32 32 32 32 26>;
+			status = "disabled";
+		};
+
+		upg_gio_aon: gpio@409800 {
+			compatible = "brcm,bcm7445-gpio", "brcm,brcmstb-gpio";
+			reg = <0x409800 0x60>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			brcm,gpio-bank-widths = <21 0 6>;
+			status = "disabled";
+		};
+
 		uart0: serial@406700 {
 			compatible = "ns16550a";
 			reg = <0x406700 0x20>;
