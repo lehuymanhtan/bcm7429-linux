@@ -865,7 +865,7 @@ static void bcm7429_hw_modeset(struct bcm7429_fb_par *par, bool is_1080p,
 	bcm_rmw32(par, 0x1042030cU, ~0x1fU, 0x00U);
 	bcm_rmw32(par, 0x1042031cU, ~0x03U, 0x03U);
 	bcm_rmw32(par, 0x10420340U, ~0x08U, 0x08U);
-	bcm_rmw32(par, 0x10420348U, ~0x01U, 0x00U);
+	/* Do not gate 0x10420348 (CLKGEN_GFX_V3D); owned by drm/vc4 */
 	bcm_rmw32(par, 0x10420424U, ~0x01U, 0x00U);
 
 	/* Pulse HDMI_TX core soft reset prior to RM/PLL configuration */

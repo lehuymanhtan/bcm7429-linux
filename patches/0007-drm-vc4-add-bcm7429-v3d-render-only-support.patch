@@ -711,7 +711,18 @@
  }
  
  static int bin_slot_try_alloc(struct vc4_dev *vc4)
-@@ -443,6 +576,20 @@
+@@ -393,6 +526,10 @@
+ 	if (ret != 0)
+ 		return ret;
+ 
++	if (v3d->is_bcm7429 && v3d->clk_mmio &&
++	    !(__raw_readl(v3d->clk_mmio + BCM7429_CLKGEN_GFX_V3D) & 0x01U))
++		bcm7429_v3d_hw_enable(v3d);
++
+ 	vc4_v3d_init_hw(&vc4->base);
+ 
+ 	vc4_irq_enable(&vc4->base);
+@@ -443,6 +580,20 @@
  	vc4->v3d = v3d;
  	v3d->vc4 = vc4;
  
@@ -732,7 +743,7 @@
  	v3d->clk = devm_clk_get_optional(dev, NULL);
  	if (IS_ERR(v3d->clk))
  		return dev_err_probe(dev, PTR_ERR(v3d->clk), "Failed to get V3D clock\n");
-@@ -460,11 +607,32 @@
+@@ -460,11 +611,32 @@
  	if (ret)
  		return ret;
  
@@ -770,7 +781,7 @@
  	}
  
  	/* Reset the binner overflow address/size at setup, to be sure
-@@ -537,6 +705,7 @@
+@@ -537,6 +709,7 @@
  
  const struct of_device_id vc4_v3d_dt_match[] = {
  	{ .compatible = "brcm,bcm2835-v3d" },
