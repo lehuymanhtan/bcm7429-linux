@@ -22,6 +22,9 @@
 
 #include <linux/bcm7429_m2mc.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/dma-resv.h>
 #include <linux/errno.h>
 #include <linux/fb.h>
 #include <linux/io.h>
@@ -34,6 +37,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
@@ -88,6 +92,7 @@ module_param(mmap_flush_hz, uint, 0644);
 MODULE_PARM_DESC(mmap_flush_hz, "Periodic L2 flush rate (Hz, 0..60) for single-buffered mmap users (default 60)");
 
 struct bcm7429_fb_par {
+	struct device *dev;
 	void __iomem *mmio;
 	u32 __iomem *rul;
 	phys_addr_t fb_phys;
@@ -2227,6 +2232,185 @@ static int bcm7429_fb_yuv_blit_ioctl(struct bcm7429_fb_par *par,
 	return ret;
 }
 
+#ifdef CONFIG_DMA_SHARED_BUFFER
+static int bcm7429_fb_dmabuf_blit_ioctl(struct bcm7429_fb_par *par,
+					const struct bcm7429_fb_dmabuf_blit *req)
+{
+	bool raw_alpha = (req->src_fmt == req->dst_fmt);
+	u32 src_def1, src_def2, src_def3, src_bpp;
+	u32 out_def1, out_def2, out_def3, dst_bpp;
+	u32 dst_pa = 0;
+	u64 src_end, dma_base, dma_len, src_pa;
+	struct dma_buf *dmabuf;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	struct scatterlist *sg;
+	struct bcm7429_m2mc_state *st;
+	long wait_ret;
+	int i, ret;
+
+	if (!bcm7429_m2mc_ready())
+		return -ENODEV;
+	if (!par->dev)
+		return -ENODEV;
+	if (req->flags || req->dmabuf_fd < 0 || !req->width || !req->height)
+		return -EINVAL;
+	if (req->src_fmt != BCM7429_PIXFMT_XRGB8888 &&
+	    req->src_fmt != BCM7429_PIXFMT_ARGB8888 &&
+	    req->src_fmt != BCM7429_PIXFMT_RGB565)
+		return -EINVAL;
+	if (req->dst_fmt != BCM7429_PIXFMT_XRGB8888 &&
+	    req->dst_fmt != BCM7429_PIXFMT_ARGB8888 &&
+	    req->dst_fmt != BCM7429_PIXFMT_RGB565)
+		return -EINVAL;
+
+	ret = bcm7429_m2mc_fmt_regs(req->src_fmt, true, raw_alpha,
+				    &src_def1, &src_def2, &src_def3, &src_bpp);
+	if (ret)
+		return ret;
+	ret = bcm7429_m2mc_fmt_regs(req->dst_fmt, false, raw_alpha,
+				    &out_def1, &out_def2, &out_def3, &dst_bpp);
+	if (ret)
+		return ret;
+
+	if (!req->src_pitch || (req->src_pitch & 3U))
+		return -EINVAL;
+	if ((u64)(req->src_x + req->width) * src_bpp > req->src_pitch)
+		return -EINVAL;
+
+	src_end = (u64)req->src_offset +
+		  (u64)(req->src_y + req->height - 1U) * req->src_pitch +
+		  (u64)(req->src_x + req->width) * src_bpp;
+
+	ret = bcm7429_fb_validate_surf(par, req->dst_offset, req->dst_pitch,
+				       dst_bpp, req->dst_x, req->dst_y,
+				       req->width, req->height,
+				       &dst_pa, NULL, NULL);
+	if (ret)
+		return ret;
+
+	dmabuf = dma_buf_get(req->dmabuf_fd);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	if (src_end > dmabuf->size) {
+		ret = -EINVAL;
+		goto err_put;
+	}
+
+	/* Wait for any in-flight GPU (V3D) rendering into this dma-buf */
+	wait_ret = dma_resv_wait_timeout(dmabuf->resv, DMA_RESV_USAGE_WRITE,
+					 true, msecs_to_jiffies(2000));
+	if (wait_ret == 0) {
+		ret = -ETIMEDOUT;
+		goto err_put;
+	} else if (wait_ret < 0) {
+		ret = (int)wait_ret;
+		goto err_put;
+	}
+
+	attach = dma_buf_attach(dmabuf, par->dev);
+	if (IS_ERR(attach)) {
+		ret = PTR_ERR(attach);
+		goto err_put;
+	}
+
+	sgt = dma_buf_map_attachment_unlocked(attach, DMA_TO_DEVICE);
+	if (IS_ERR(sgt)) {
+		ret = PTR_ERR(sgt);
+		goto err_detach;
+	}
+
+	/* Verify single contiguous DMA address range covering [0, src_end) */
+	dma_base = 0;
+	dma_len = 0;
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		u64 seg_addr = sg_dma_address(sg);
+		u64 seg_len = sg_dma_len(sg);
+
+		if (i == 0) {
+			dma_base = seg_addr;
+			dma_len = seg_len;
+		} else if (seg_addr == dma_base + dma_len) {
+			dma_len += seg_len;
+		} else {
+			ret = -EINVAL;
+			goto err_unmap;
+		}
+	}
+
+	if (!dma_len || src_end > dma_len) {
+		ret = -EINVAL;
+		goto err_unmap;
+	}
+
+	src_pa = dma_base + req->src_offset;
+	if (src_pa + (src_end - req->src_offset) > 0x100000000ULL) {
+		ret = -EINVAL;
+		goto err_unmap;
+	}
+
+	WRITE_ONCE(par->explicit_flush, true);
+
+	mutex_lock(&par->blit_lock);
+	if (!par->m2mc_pkts) {
+		par->m2mc_pkts = kcalloc(BCM7429_M2MC_MAX_BATCH,
+					 sizeof(*par->m2mc_pkts), GFP_KERNEL);
+		if (!par->m2mc_pkts) {
+			mutex_unlock(&par->blit_lock);
+			ret = -ENOMEM;
+			goto err_unmap;
+		}
+	}
+
+	st = &par->m2mc_pkts[0];
+	bcm7429_m2mc_state_init(st);
+
+	st->src_feeder_enable = 1U;
+	st->src_addr_0 = (u32)src_pa;
+	st->src_stride_0 = req->src_pitch;
+	st->src_fmt_def1 = src_def1;
+	st->src_fmt_def2 = src_def2;
+	st->src_fmt_def3 = src_def3;
+	st->src_w_alpha = 0x00ff00ffU;
+	st->src_const_color = 0xff000000U;
+
+	st->out_feeder_enable = 1U;
+	st->out_addr_0 = dst_pa;
+	st->out_stride_0 = req->dst_pitch;
+	st->out_fmt_def1 = out_def1;
+	st->out_fmt_def2 = out_def2;
+	st->out_fmt_def3 = out_def3;
+
+	st->blit_header = 0x00004000U;
+	st->blit_src_tl = ((u32)req->src_y << 16) | req->src_x;
+	st->blit_src_sz = ((u32)req->width << 16) | req->height;
+	st->blit_dst_tl = ((u32)req->dst_y << 16) | req->dst_x;
+	st->blit_dst_sz = st->blit_src_sz;
+	st->blit_out_tl = st->blit_dst_tl;
+	st->blit_out_sz = st->blit_src_sz;
+	st->rop_op = 0xccU;
+	st->blit_ctrl = 0U;
+
+	ret = bcm7429_m2mc_submit_packets(st, 1U);
+	mutex_unlock(&par->blit_lock);
+
+err_unmap:
+	dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_TO_DEVICE);
+err_detach:
+	dma_buf_detach(dmabuf, attach);
+err_put:
+	dma_buf_put(dmabuf);
+	return ret;
+}
+#else
+static int bcm7429_fb_dmabuf_blit_ioctl(struct bcm7429_fb_par *par,
+					const struct bcm7429_fb_dmabuf_blit *req)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 			    unsigned long arg)
 {
@@ -2406,11 +2590,14 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 
 		memset(&caps, 0, sizeof(caps));
 		caps.version = 1U;
-		if (bcm7429_m2mc_ready())
+		if (bcm7429_m2mc_ready()) {
 			caps.caps |= BCM7429_FB_CAP_M2MC |
 				     BCM7429_FB_CAP_COMPOSITE |
 				     BCM7429_FB_CAP_SOLID_MASK_A8 |
 				     BCM7429_FB_CAP_YUV_BLIT;
+			if (IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
+				caps.caps |= BCM7429_FB_CAP_DMABUF_BLIT;
+		}
 		if (par->map_mode == BCM7429_MAP_CACHED)
 			caps.caps |= BCM7429_FB_CAP_CACHED_VRAM;
 		caps.vram_size = (u32)par->vram_size;
@@ -2428,6 +2615,13 @@ static int bcm7429_fb_ioctl(struct fb_info *info, unsigned int cmd,
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
 		return bcm7429_fb_yuv_blit_ioctl(par, &req);
+	}
+	case BCM7429_FB_DMABUF_BLIT: {
+		struct bcm7429_fb_dmabuf_blit req;
+
+		if (copy_from_user(&req, argp, sizeof(req)))
+			return -EFAULT;
+		return bcm7429_fb_dmabuf_blit_ioctl(par, &req);
 	}
 	default:
 		return -ENOTTY;
@@ -2543,6 +2737,8 @@ static int bcm7429_fb_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	par = info->par;
+	par->dev = dev;
+	dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	mutex_init(&par->mode_lock);
 	mutex_init(&par->blit_lock);
 	spin_lock_init(&par->rul_lock);

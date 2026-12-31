@@ -368,29 +368,98 @@
  /* Sets the registers for the next job to be actually be executed in
 --- a/drivers/gpu/drm/vc4/vc4_irq.c
 +++ b/drivers/gpu/drm/vc4/vc4_irq.c
-@@ -211,6 +211,9 @@
+@@ -210,37 +210,62 @@
+ 	struct vc4_dev *vc4 = to_vc4_dev(dev);
  	uint32_t intctl;
  	irqreturn_t status = IRQ_NONE;
++	bool is_bcm7429 = (vc4->v3d && vc4->v3d->is_bcm7429);
++	int loops = 0;
  
-+	if (vc4->v3d && vc4->v3d->is_bcm7429 && !vc4_v3d_bcm7429_irq_pending(vc4))
+-	barrier();
+-	intctl = V3D_READ(V3D_INTCTL);
++	if (is_bcm7429 && !vc4_v3d_bcm7429_irq_pending(vc4))
 +		return IRQ_NONE;
-+
- 	barrier();
- 	intctl = V3D_READ(V3D_INTCTL);
  
-@@ -221,6 +224,11 @@
+-	/* Acknowledge the interrupts we're handling here. The binner
+-	 * last flush / render frame done interrupt will be cleared,
+-	 * while OUTOMEM will stay high until the underlying cause is
+-	 * cleared.
++	/*
++	 * BCM7429 GFX_L2 (0x10463000) is an edge-latched L2 controller.
++	 * Acknowledge GFX_L2 before reading/clearing V3D_INTCTL and drain
++	 * all enabled V3D_INTCTL bits in a loop so V3D's IRQ output always
++	 * drops low before returning (otherwise an edge arriving between
++	 * V3D_INTCTL clear and GFX_L2 clear leaves V3D_INTCTL stuck high
++	 * with GFX_L2_STATUS=0 until hangcheck resets the GPU).
  	 */
- 	V3D_WRITE(V3D_INTCTL, intctl);
- 
-+	if (vc4->v3d && vc4->v3d->is_bcm7429) {
-+		vc4_v3d_bcm7429_irq_ack(vc4);
-+		status = IRQ_HANDLED;
-+	}
+-	V3D_WRITE(V3D_INTCTL, intctl);
+-
+-	if (intctl & V3D_INT_OUTOMEM) {
+-		/* Disable OUTOMEM until the work is done. */
+-		V3D_WRITE(V3D_INTDIS, V3D_INT_OUTOMEM);
+-		schedule_work(&vc4->overflow_mem_work);
+-		status = IRQ_HANDLED;
+-	}
+-
+-	if (intctl & V3D_INT_FLDONE) {
+-		spin_lock(&vc4->job_lock);
+-		vc4_irq_finish_bin_job(dev);
+-		spin_unlock(&vc4->job_lock);
+-		status = IRQ_HANDLED;
+-	}
+-
+-	if (intctl & V3D_INT_FRDONE) {
+-		spin_lock(&vc4->job_lock);
+-		vc4_irq_finish_render_job(dev);
+-		spin_unlock(&vc4->job_lock);
+-		status = IRQ_HANDLED;
+-	}
++	do {
++		if (is_bcm7429) {
++			vc4_v3d_bcm7429_irq_ack(vc4);
++			status = IRQ_HANDLED;
++		}
 +
- 	if (intctl & V3D_INT_OUTOMEM) {
- 		/* Disable OUTOMEM until the work is done. */
- 		V3D_WRITE(V3D_INTDIS, V3D_INT_OUTOMEM);
-@@ -286,6 +294,7 @@
++		barrier();
++		intctl = V3D_READ(V3D_INTCTL);
++		if (is_bcm7429) {
++			intctl &= V3D_READ(V3D_INTENA);
++			if (!intctl)
++				break;
++		}
++
++		/* Acknowledge the interrupts we're handling here. The binner
++		 * last flush / render frame done interrupt will be cleared,
++		 * while OUTOMEM will stay high until the underlying cause is
++		 * cleared.
++		 */
++		V3D_WRITE(V3D_INTCTL, intctl);
++
++		if (intctl & V3D_INT_OUTOMEM) {
++			/* Disable OUTOMEM until the work is done. */
++			V3D_WRITE(V3D_INTDIS, V3D_INT_OUTOMEM);
++			schedule_work(&vc4->overflow_mem_work);
++			status = IRQ_HANDLED;
++		}
++
++		if (intctl & V3D_INT_FLDONE) {
++			spin_lock(&vc4->job_lock);
++			vc4_irq_finish_bin_job(dev);
++			spin_unlock(&vc4->job_lock);
++			status = IRQ_HANDLED;
++		}
++
++		if (intctl & V3D_INT_FRDONE) {
++			spin_lock(&vc4->job_lock);
++			vc4_irq_finish_render_job(dev);
++			spin_unlock(&vc4->job_lock);
++			status = IRQ_HANDLED;
++		}
++	} while (is_bcm7429 && ++loops < 64);
+ 
+ 	return status;
+ }
+@@ -286,6 +311,7 @@
  	/* Enable our set of interrupts, masking out any others. */
  	V3D_WRITE(V3D_INTDIS, ~mask);
  	V3D_WRITE(V3D_INTENA, mask);
@@ -398,7 +467,7 @@
  }
  
  void
-@@ -300,6 +309,7 @@
+@@ -300,6 +326,7 @@
  		return;
  
  	/* Disable sending interrupts for our driver's IRQs. */
@@ -406,7 +475,7 @@
  	V3D_WRITE(V3D_INTDIS, ~0);
  
  	/* Finish any interrupt handler still in flight. */
-@@ -307,6 +317,7 @@
+@@ -307,6 +334,7 @@
  
  	/* Clear any pending interrupts we might have left. */
  	V3D_WRITE(V3D_INTCTL, ~0);
@@ -414,7 +483,7 @@
  
  	cancel_work_sync(&vc4->overflow_mem_work);
  }
-@@ -314,6 +325,7 @@
+@@ -314,6 +342,7 @@
  int vc4_irq_install(struct drm_device *dev, int irq)
  {
  	struct vc4_dev *vc4 = to_vc4_dev(dev);
@@ -422,7 +491,7 @@
  	int ret;
  
  	if (WARN_ON_ONCE(vc4->gen > VC4_GEN_4))
-@@ -324,7 +336,10 @@
+@@ -324,7 +353,10 @@
  
  	vc4_irq_prepare(dev);
  
