@@ -1,0 +1,905 @@
+--- a/drivers/gpu/drm/vc4/Kconfig
++++ b/drivers/gpu/drm/vc4/Kconfig
+@@ -1,25 +1,34 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++config DRM_VC4_RENDER_ONLY
++	bool "Broadcom VC4 V3D render-only mode (no BCM2835 display pipeline)"
++	depends on BMIPS_GENERIC || COMPILE_TEST
++	default y if BMIPS_GENERIC
++	help
++	  Build only the VideoCore IV V3D 3D GPU render engine without the
++	  BCM2835/BCM2711 HVS/HDMI/DSI/DPI/VEC display pipeline or Raspberry Pi
++	  firmware dependency. Used on Broadcom STB SoCs such as BCM7429.
++
+ config DRM_VC4
+ 	tristate "Broadcom VC4 Graphics"
+-	depends on ARCH_BCM || ARCH_BCM2835 || COMPILE_TEST
++	depends on ARCH_BCM || ARCH_BCM2835 || BMIPS_GENERIC || COMPILE_TEST
+ 	# Make sure not 'y' when RASPBERRYPI_FIRMWARE is 'm'. This can only
+ 	# happen when COMPILE_TEST=y, hence the added !RASPBERRYPI_FIRMWARE.
+-	depends on RASPBERRYPI_FIRMWARE || (COMPILE_TEST && !RASPBERRYPI_FIRMWARE)
++	depends on DRM_VC4_RENDER_ONLY || RASPBERRYPI_FIRMWARE || (COMPILE_TEST && !RASPBERRYPI_FIRMWARE)
+ 	depends on DRM
+-	depends on SND && SND_SOC
+-	depends on COMMON_CLK
++	depends on DRM_VC4_RENDER_ONLY || (SND && SND_SOC)
++	depends on DRM_VC4_RENDER_ONLY || COMMON_CLK
+ 	depends on PM
+-	select DRM_DISPLAY_HDMI_HELPER
+-	select DRM_DISPLAY_HDMI_STATE_HELPER
+-	select DRM_DISPLAY_HELPER
+-	select DRM_KMS_HELPER
++	select DRM_DISPLAY_HDMI_HELPER if !DRM_VC4_RENDER_ONLY
++	select DRM_DISPLAY_HDMI_STATE_HELPER if !DRM_VC4_RENDER_ONLY
++	select DRM_DISPLAY_HELPER if !DRM_VC4_RENDER_ONLY
++	select DRM_KMS_HELPER if !DRM_VC4_RENDER_ONLY
+ 	select DRM_GEM_DMA_HELPER
+-	select DRM_PANEL_BRIDGE
+-	select SND_PCM
+-	select SND_PCM_ELD
+-	select SND_SOC_GENERIC_DMAENGINE_PCM
+-	select SND_SOC_HDMI_CODEC
+-	select DRM_MIPI_DSI
++	select DRM_PANEL_BRIDGE if !DRM_VC4_RENDER_ONLY
++	select SND_PCM if !DRM_VC4_RENDER_ONLY
++	select SND_PCM_ELD if !DRM_VC4_RENDER_ONLY
++	select SND_SOC_GENERIC_DMAENGINE_PCM if !DRM_VC4_RENDER_ONLY
++	select SND_SOC_HDMI_CODEC if !DRM_VC4_RENDER_ONLY
++	select DRM_MIPI_DSI if !DRM_VC4_RENDER_ONLY
+ 	help
+ 	  Choose this option if you have a system that has a Broadcom
+ 	  VC4 GPU, such as the Raspberry Pi or other BCM2708/BCM2835.
+@@ -30,7 +39,7 @@
+ 
+ config DRM_VC4_HDMI_CEC
+ 	bool "Broadcom VC4 HDMI CEC Support"
+-	depends on DRM_VC4
++	depends on DRM_VC4 && !DRM_VC4_RENDER_ONLY
+ 	select CEC_CORE
+ 	help
+ 	  Choose this option if you have a Broadcom VC4 GPU
+@@ -38,7 +47,7 @@
+ 
+ config DRM_VC4_KUNIT_TEST
+ 	tristate "KUnit tests for VC4" if !KUNIT_ALL_TESTS
+-	depends on DRM_VC4 && KUNIT
++	depends on DRM_VC4 && !DRM_VC4_RENDER_ONLY && KUNIT
+ 	select DRM_KUNIT_TEST_HELPERS
+ 	default KUNIT_ALL_TESTS
+ 	help
+--- a/drivers/gpu/drm/vc4/Makefile
++++ b/drivers/gpu/drm/vc4/Makefile
+@@ -1,30 +1,34 @@
+ # SPDX-License-Identifier: GPL-2.0
+ # Please keep these build lists sorted!
+ 
+-# core driver code
++# core V3D driver code
+ vc4-y := \
+ 	vc4_bo.o \
+-	vc4_crtc.o \
+ 	vc4_drv.o \
+-	vc4_dpi.o \
+-	vc4_dsi.o \
+ 	vc4_fence.o \
+-	vc4_kms.o \
+ 	vc4_gem.o \
+-	vc4_hdmi.o \
+-	vc4_hdmi_phy.o \
+-	vc4_vec.o \
+-	vc4_hvs.o \
+ 	vc4_irq.o \
+ 	vc4_perfmon.o \
+-	vc4_plane.o \
+ 	vc4_render_cl.o \
+ 	vc4_trace_points.o \
+-	vc4_txp.o \
+ 	vc4_v3d.o \
+ 	vc4_validate.o \
+ 	vc4_validate_shaders.o
+ 
++ifndef CONFIG_DRM_VC4_RENDER_ONLY
++vc4-y += \
++	vc4_crtc.o \
++	vc4_dpi.o \
++	vc4_dsi.o \
++	vc4_hdmi.o \
++	vc4_hdmi_phy.o \
++	vc4_hvs.o \
++	vc4_kms.o \
++	vc4_plane.o \
++	vc4_txp.o \
++	vc4_vec.o
++endif
++
+ vc4-$(CONFIG_DRM_VC4_KUNIT_TEST) += \
+ 	tests/vc4_mock.o \
+ 	tests/vc4_mock_crtc.o \
+--- a/drivers/gpu/drm/vc4/vc4_debugfs.c
++++ b/drivers/gpu/drm/vc4/vc4_debugfs.c
+@@ -24,7 +24,9 @@
+ 	struct vc4_dev *vc4 = to_vc4_dev(minor->dev);
+ 	struct drm_device *drm = &vc4->base;
+ 
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ 	drm_WARN_ON(drm, vc4_hvs_debugfs_init(minor));
++#endif
+ 
+ 	if (vc4->v3d) {
+ 		drm_WARN_ON(drm, vc4_bo_debugfs_init(minor));
+--- a/drivers/gpu/drm/vc4/vc4_drv.c
++++ b/drivers/gpu/drm/vc4/vc4_drv.c
+@@ -20,7 +20,9 @@
+  * driver.
+  */
+ 
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ #include <linux/aperture.h>
++#endif
+ #include <linux/clk.h>
+ #include <linux/component.h>
+ #include <linux/device.h>
+@@ -31,12 +33,13 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ 
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ #include <drm/drm_atomic_helper.h>
+-#include <drm/drm_drv.h>
+ #include <drm/drm_fbdev_dma.h>
+ #include <drm/drm_vblank.h>
+-
+ #include <soc/bcm2835/raspberrypi-firmware.h>
++#endif
++#include <drm/drm_drv.h>
+ 
+ #include "uapi/drm/vc4_drm.h"
+ 
+@@ -110,6 +113,13 @@
+ 		if (ret)
+ 			return ret;
+ 		args->value = V3D_READ(V3D_IDENT0);
++		/*
++		 * BCM7429B0 V3D B2 reports TVER=3 (0x03443356) while using the
++		 * VideoCore IV V3D 2.1 CLE/QPU ISA; report V3D 2.x to Mesa vc4.
++		 */
++		if (vc4->v3d->is_bcm7429 &&
++		    args->value == V3D_EXPECTED_IDENT0_BCM7429)
++			args->value = V3D_EXPECTED_IDENT0;
+ 		vc4_v3d_pm_put(vc4);
+ 		break;
+ 	case DRM_VC4_PARAM_V3D_IDENT1:
+@@ -117,6 +127,8 @@
+ 		if (ret)
+ 			return ret;
+ 		args->value = V3D_READ(V3D_IDENT1);
++		if (vc4->v3d->is_bcm7429)
++			args->value = (args->value & ~V3D_IDENT1_REV_MASK) | 1U;
+ 		vc4_v3d_pm_put(vc4);
+ 		break;
+ 	case DRM_VC4_PARAM_V3D_IDENT2:
+@@ -197,8 +209,11 @@
+ };
+ 
+ const struct drm_driver vc4_drm_driver = {
+-	.driver_features = (DRIVER_MODESET |
++	.driver_features = (
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
++			    DRIVER_MODESET |
+ 			    DRIVER_ATOMIC |
++#endif
+ 			    DRIVER_GEM |
+ 			    DRIVER_RENDER |
+ 			    DRIVER_SYNCOBJ),
+@@ -277,6 +292,7 @@
+ 	{ .compatible = "brcm,bcm2711-hvs" },
+ 	{ .compatible = "brcm,bcm2835-hvs" },
+ 	{ .compatible = "brcm,bcm2835-v3d" },
++	{ .compatible = "brcm,bcm7429-v3d" },
+ 	{ .compatible = "brcm,cygnus-v3d" },
+ 	{ .compatible = "brcm,vc4-v3d" },
+ 	{}
+@@ -286,11 +302,13 @@
+ {
+ 	struct platform_device *pdev = to_platform_device(dev);
+ 	const struct drm_driver *driver;
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ 	struct rpi_firmware *firmware = NULL;
++	struct drm_crtc *crtc;
++#endif
+ 	struct drm_device *drm;
+ 	struct vc4_dev *vc4;
+ 	struct device_node *node;
+-	struct drm_crtc *crtc;
+ 	enum vc4_gen gen;
+ 	int ret = 0;
+ 
+@@ -335,9 +353,11 @@
+ 			goto err;
+ 	}
+ 
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ 	ret = drmm_mode_config_init(drm);
+ 	if (ret)
+ 		goto err;
++#endif
+ 
+ 	if (gen == VC4_GEN_4) {
+ 		ret = vc4_gem_init(drm);
+@@ -345,6 +365,7 @@
+ 			goto err;
+ 	}
+ 
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ 	node = of_find_compatible_node(NULL, NULL, "raspberrypi,bcm2835-firmware");
+ 	if (node) {
+ 		firmware = rpi_firmware_get(node);
+@@ -372,6 +393,7 @@
+ 
+ 		rpi_firmware_put(firmware);
+ 	}
++#endif
+ 
+ 	ret = component_bind_all(dev, drm);
+ 	if (ret)
+@@ -381,6 +403,7 @@
+ 	if (ret)
+ 		goto err;
+ 
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ 	ret = vc4_plane_create_additional_planes(drm);
+ 	if (ret)
+ 		goto err;
+@@ -391,12 +414,15 @@
+ 
+ 	drm_for_each_crtc(crtc, drm)
+ 		vc4_crtc_disable_at_boot(crtc);
++#endif
+ 
+ 	ret = drm_dev_register(drm, 0);
+ 	if (ret < 0)
+ 		goto err;
+ 
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ 	drm_fbdev_dma_setup(drm, 16);
++#endif
+ 
+ 	return 0;
+ 
+@@ -410,7 +436,9 @@
+ 	struct drm_device *drm = dev_get_drvdata(dev);
+ 
+ 	drm_dev_unplug(drm);
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ 	drm_atomic_helper_shutdown(drm);
++#endif
+ 	dev_set_drvdata(dev, NULL);
+ }
+ 
+@@ -429,6 +457,7 @@
+  *     support 4kp60 or not.
+  */
+ static struct platform_driver *const component_drivers[] = {
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ 	&vc4_hvs_driver,
+ 	&vc4_hdmi_driver,
+ 	&vc4_vec_driver,
+@@ -436,6 +465,7 @@
+ 	&vc4_dsi_driver,
+ 	&vc4_txp_driver,
+ 	&vc4_crtc_driver,
++#endif
+ 	&vc4_v3d_driver,
+ };
+ 
+@@ -457,12 +487,15 @@
+ 
+ static void vc4_platform_drm_shutdown(struct platform_device *pdev)
+ {
++#ifndef CONFIG_DRM_VC4_RENDER_ONLY
+ 	drm_atomic_helper_shutdown(platform_get_drvdata(pdev));
++#endif
+ }
+ 
+ static const struct of_device_id vc4_of_match[] = {
+ 	{ .compatible = "brcm,bcm2711-vc5", },
+ 	{ .compatible = "brcm,bcm2835-vc4", },
++	{ .compatible = "brcm,bcm7429-vc4", },
+ 	{ .compatible = "brcm,cygnus-vc4", },
+ 	{},
+ };
+--- a/drivers/gpu/drm/vc4/vc4_drv.h
++++ b/drivers/gpu/drm/vc4/vc4_drv.h
+@@ -300,6 +300,11 @@
+ 	void __iomem *regs;
+ 	struct clk *clk;
+ 	struct debugfs_regset32 regset;
++
++	bool is_bcm7429;
++	void __iomem *clk_mmio;
++	void __iomem *gfx_l2_mmio;
++	void __iomem *gfx_rgr_mmio;
+ };
+ 
+ struct vc4_hvs {
+@@ -1036,6 +1041,12 @@
+ int vc4_v3d_pm_get(struct vc4_dev *vc4);
+ void vc4_v3d_pm_put(struct vc4_dev *vc4);
+ int vc4_v3d_debugfs_init(struct drm_minor *minor);
++void vc4_v3d_bcm7429_flush_cache(struct vc4_dev *vc4);
++void vc4_v3d_bcm7429_reset(struct vc4_dev *vc4);
++void vc4_v3d_bcm7429_irq_enable(struct vc4_dev *vc4);
++void vc4_v3d_bcm7429_irq_disable(struct vc4_dev *vc4);
++bool vc4_v3d_bcm7429_irq_pending(struct vc4_dev *vc4);
++void vc4_v3d_bcm7429_irq_ack(struct vc4_dev *vc4);
+ 
+ /* vc4_validate.c */
+ int
+--- a/drivers/gpu/drm/vc4/vc4_gem.c
++++ b/drivers/gpu/drm/vc4/vc4_gem.c
+@@ -295,7 +295,9 @@
+ 	DRM_INFO("Resetting GPU.\n");
+ 
+ 	mutex_lock(&vc4->power_lock);
+-	if (vc4->power_refcount) {
++	if (vc4->v3d && vc4->v3d->is_bcm7429) {
++		vc4_v3d_bcm7429_reset(vc4);
++	} else if (vc4->power_refcount) {
+ 		/* Power the device off and back on the by dropping the
+ 		 * reference on runtime PM.
+ 		 */
+@@ -467,6 +469,8 @@
+ 		  VC4_SET_FIELD(0xf, V3D_SLCACTL_T0CC) |
+ 		  VC4_SET_FIELD(0xf, V3D_SLCACTL_UCC) |
+ 		  VC4_SET_FIELD(0xf, V3D_SLCACTL_ICC));
++
++	vc4_v3d_bcm7429_flush_cache(vc4);
+ }
+ 
+ static void
+@@ -480,6 +484,8 @@
+ 	V3D_WRITE(V3D_SLCACTL,
+ 		  VC4_SET_FIELD(0xf, V3D_SLCACTL_T1CC) |
+ 		  VC4_SET_FIELD(0xf, V3D_SLCACTL_T0CC));
++
++	vc4_v3d_bcm7429_flush_cache(vc4);
+ }
+ 
+ /* Sets the registers for the next job to be actually be executed in
+--- a/drivers/gpu/drm/vc4/vc4_irq.c
++++ b/drivers/gpu/drm/vc4/vc4_irq.c
+@@ -211,6 +211,9 @@
+ 	uint32_t intctl;
+ 	irqreturn_t status = IRQ_NONE;
+ 
++	if (vc4->v3d && vc4->v3d->is_bcm7429 && !vc4_v3d_bcm7429_irq_pending(vc4))
++		return IRQ_NONE;
++
+ 	barrier();
+ 	intctl = V3D_READ(V3D_INTCTL);
+ 
+@@ -221,6 +224,11 @@
+ 	 */
+ 	V3D_WRITE(V3D_INTCTL, intctl);
+ 
++	if (vc4->v3d && vc4->v3d->is_bcm7429) {
++		vc4_v3d_bcm7429_irq_ack(vc4);
++		status = IRQ_HANDLED;
++	}
++
+ 	if (intctl & V3D_INT_OUTOMEM) {
+ 		/* Disable OUTOMEM until the work is done. */
+ 		V3D_WRITE(V3D_INTDIS, V3D_INT_OUTOMEM);
+@@ -286,6 +294,7 @@
+ 	/* Enable our set of interrupts, masking out any others. */
+ 	V3D_WRITE(V3D_INTDIS, ~mask);
+ 	V3D_WRITE(V3D_INTENA, mask);
++	vc4_v3d_bcm7429_irq_enable(vc4);
+ }
+ 
+ void
+@@ -300,6 +309,7 @@
+ 		return;
+ 
+ 	/* Disable sending interrupts for our driver's IRQs. */
++	vc4_v3d_bcm7429_irq_disable(vc4);
+ 	V3D_WRITE(V3D_INTDIS, ~0);
+ 
+ 	/* Finish any interrupt handler still in flight. */
+@@ -307,6 +317,7 @@
+ 
+ 	/* Clear any pending interrupts we might have left. */
+ 	V3D_WRITE(V3D_INTCTL, ~0);
++	vc4_v3d_bcm7429_irq_ack(vc4);
+ 
+ 	cancel_work_sync(&vc4->overflow_mem_work);
+ }
+@@ -314,6 +325,7 @@
+ int vc4_irq_install(struct drm_device *dev, int irq)
+ {
+ 	struct vc4_dev *vc4 = to_vc4_dev(dev);
++	unsigned long irqflags = 0;
+ 	int ret;
+ 
+ 	if (WARN_ON_ONCE(vc4->gen > VC4_GEN_4))
+@@ -324,7 +336,10 @@
+ 
+ 	vc4_irq_prepare(dev);
+ 
+-	ret = request_irq(irq, vc4_irq, 0, dev->driver->name, dev);
++	if (vc4->v3d && vc4->v3d->is_bcm7429)
++		irqflags |= IRQF_SHARED;
++
++	ret = request_irq(irq, vc4_irq, irqflags, dev->driver->name, dev);
+ 	if (ret)
+ 		return ret;
+ 
+--- a/drivers/gpu/drm/vc4/vc4_regs.h
++++ b/drivers/gpu/drm/vc4/vc4_regs.h
+@@ -25,6 +25,11 @@
+ 	('V' << 0) | \
+ 	('3' << 8) | \
+ 	 ('D' << 16))
++# define V3D_EXPECTED_IDENT0_BCM7429 \
++	((3 << 24) | \
++	('V' << 0) | \
++	('3' << 8) | \
++	 ('D' << 16))
+ 
+ #define V3D_IDENT1   0x00004
+ /* Multiples of 1kb */
+@@ -61,6 +66,7 @@
+ #define V3D_INTCTL   0x00030
+ #define V3D_INTENA   0x00034
+ #define V3D_INTDIS   0x00038
++#define V3D_BCM7429_MISC_CTL 0x00040
+ # define V3D_INT_SPILLUSE                              BIT(3)
+ # define V3D_INT_OUTOMEM                               BIT(2)
+ # define V3D_INT_FLDONE                                BIT(1)
+@@ -121,6 +127,9 @@
+ # define V3D_PCTRE_EN	BIT(31)
+ #define V3D_PCTR(x)  (0x00680 + ((x) * 8))
+ #define V3D_PCTRS(x) (0x00684 + ((x) * 8))
++#define V3D_BCM7429_BRIDGE_CTL 0x00a0c
++# define V3D_BCM7429_BRIDGE_CACHE_CLR BIT(0)
++#define V3D_DBCFG    0x00e00
+ #define V3D_DBGE     0x00f00
+ #define V3D_FDBGO    0x00f04
+ #define V3D_FDBGB    0x00f08
+--- a/drivers/gpu/drm/vc4/vc4_render_cl.c
++++ b/drivers/gpu/drm/vc4/vc4_render_cl.c
+@@ -35,6 +35,8 @@
+  * actually fairly low.
+  */
+ 
++#include <linux/unaligned.h>
++
+ #include "uapi/drm/vc4_drm.h"
+ #include "vc4_drv.h"
+ #include "vc4_packet.h"
+@@ -61,13 +63,13 @@
+ 
+ static inline void rcl_u16(struct vc4_rcl_setup *setup, u16 val)
+ {
+-	*(u16 *)(setup->rcl->vaddr + setup->next_offset) = val;
++	put_unaligned_le16(val, setup->rcl->vaddr + setup->next_offset);
+ 	setup->next_offset += 2;
+ }
+ 
+ static inline void rcl_u32(struct vc4_rcl_setup *setup, u32 val)
+ {
+-	*(u32 *)(setup->rcl->vaddr + setup->next_offset) = val;
++	put_unaligned_le32(val, setup->rcl->vaddr + setup->next_offset);
+ 	setup->next_offset += 4;
+ }
+ 
+--- a/drivers/gpu/drm/vc4/vc4_v3d.c
++++ b/drivers/gpu/drm/vc4/vc4_v3d.c
+@@ -160,6 +160,117 @@
+ 	mutex_unlock(&vc4->power_lock);
+ }
+ 
++/* BCM7429B0 CLKGEN / GFX_L2 / GFX_RGR helpers (shared with bcm7429-m2mc) */
++#define BCM7429_CLKGEN_PHYS_BASE	0x10420000U
++#define BCM7429_CLKGEN_SPAN		0x00001000U
++#define BCM7429_CLKGEN_GFX_108M		0x0340U /* HW_GFX_108M mask 0x17 */
++#define BCM7429_CLKGEN_GFX_V3D		0x0348U /* HW_V3D mask 0x01 */
++#define BCM7429_CLKGEN_GFX_SRAM		0x0358U /* HW_M2MC_SRAM mask 0x03 */
++
++#define BCM7429_GFX_L2_PHYS_BASE	0x10463000U
++#define BCM7429_GFX_L2_SPAN		0x00000100U
++#define BCM7429_GFX_L2_STATUS		0x0000U
++#define BCM7429_GFX_L2_CLEAR		0x0008U
++#define BCM7429_GFX_L2_MASK_SET		0x0010U
++#define BCM7429_GFX_L2_MASK_CLEAR	0x0014U
++#define BCM7429_GFX_L2_V3D_BIT		BIT(1)
++
++#define BCM7429_GFX_RGR_PHYS_BASE	0x10464000U
++#define BCM7429_GFX_RGR_SPAN		0x00000100U
++#define BCM7429_GFX_RGR_SW_RESET_0	0x0008U
++#define BCM7429_GFX_RGR_SW_RESET_V3D	BIT(0)
++
++static void bcm7429_v3d_hw_enable(struct vc4_v3d *v3d)
++{
++	u32 val;
++
++	if (v3d->clk_mmio) {
++		val = __raw_readl(v3d->clk_mmio + BCM7429_CLKGEN_GFX_SRAM);
++		if (val & 0x3U) {
++			__raw_writel((val & ~0x3U) | 0x2U,
++				     v3d->clk_mmio + BCM7429_CLKGEN_GFX_SRAM);
++			wmb();
++			udelay(10);
++			__raw_writel(val & ~0x3U,
++				     v3d->clk_mmio + BCM7429_CLKGEN_GFX_SRAM);
++			wmb();
++			udelay(10);
++		}
++		__raw_writel(__raw_readl(v3d->clk_mmio + BCM7429_CLKGEN_GFX_108M) | 0x17U,
++			     v3d->clk_mmio + BCM7429_CLKGEN_GFX_108M);
++		__raw_writel(__raw_readl(v3d->clk_mmio + BCM7429_CLKGEN_GFX_V3D) | 0x01U,
++			     v3d->clk_mmio + BCM7429_CLKGEN_GFX_V3D);
++		wmb();
++		udelay(10);
++	}
++
++	if (v3d->gfx_rgr_mmio) {
++		val = __raw_readl(v3d->gfx_rgr_mmio + BCM7429_GFX_RGR_SW_RESET_0);
++		__raw_writel(val | BCM7429_GFX_RGR_SW_RESET_V3D,
++			     v3d->gfx_rgr_mmio + BCM7429_GFX_RGR_SW_RESET_0);
++		wmb();
++		udelay(5);
++		__raw_writel(val & ~BCM7429_GFX_RGR_SW_RESET_V3D,
++			     v3d->gfx_rgr_mmio + BCM7429_GFX_RGR_SW_RESET_0);
++		wmb();
++		udelay(10);
++	}
++}
++
++void vc4_v3d_bcm7429_flush_cache(struct vc4_dev *vc4)
++{
++	u32 val;
++
++	if (!vc4->v3d || !vc4->v3d->is_bcm7429)
++		return;
++
++	val = V3D_READ(V3D_BCM7429_BRIDGE_CTL) & ~V3D_BCM7429_BRIDGE_CACHE_CLR;
++	V3D_WRITE(V3D_BCM7429_BRIDGE_CTL, val | V3D_BCM7429_BRIDGE_CACHE_CLR);
++	V3D_WRITE(V3D_BCM7429_BRIDGE_CTL, val);
++}
++
++void vc4_v3d_bcm7429_irq_enable(struct vc4_dev *vc4)
++{
++	if (!vc4->v3d || !vc4->v3d->is_bcm7429 || !vc4->v3d->gfx_l2_mmio)
++		return;
++
++	__raw_writel(BCM7429_GFX_L2_V3D_BIT,
++		     vc4->v3d->gfx_l2_mmio + BCM7429_GFX_L2_CLEAR);
++	__raw_writel(BCM7429_GFX_L2_V3D_BIT,
++		     vc4->v3d->gfx_l2_mmio + BCM7429_GFX_L2_MASK_CLEAR);
++	wmb();
++}
++
++void vc4_v3d_bcm7429_irq_disable(struct vc4_dev *vc4)
++{
++	if (!vc4->v3d || !vc4->v3d->is_bcm7429 || !vc4->v3d->gfx_l2_mmio)
++		return;
++
++	__raw_writel(BCM7429_GFX_L2_V3D_BIT,
++		     vc4->v3d->gfx_l2_mmio + BCM7429_GFX_L2_MASK_SET);
++	wmb();
++}
++
++bool vc4_v3d_bcm7429_irq_pending(struct vc4_dev *vc4)
++{
++	if (!vc4->v3d || !vc4->v3d->is_bcm7429 || !vc4->v3d->gfx_l2_mmio)
++		return true;
++
++	return !!(__raw_readl(vc4->v3d->gfx_l2_mmio + BCM7429_GFX_L2_STATUS) &
++		  BCM7429_GFX_L2_V3D_BIT);
++}
++
++void vc4_v3d_bcm7429_irq_ack(struct vc4_dev *vc4)
++{
++	if (!vc4->v3d || !vc4->v3d->is_bcm7429 || !vc4->v3d->gfx_l2_mmio)
++		return;
++
++	wmb();
++	__raw_writel(BCM7429_GFX_L2_V3D_BIT,
++		     vc4->v3d->gfx_l2_mmio + BCM7429_GFX_L2_CLEAR);
++	wmb();
++}
++
+ static void vc4_v3d_init_hw(struct drm_device *dev)
+ {
+ 	struct vc4_dev *vc4 = to_vc4_dev(dev);
+@@ -169,6 +280,28 @@
+ 	 * them, anyway.
+ 	 */
+ 	V3D_WRITE(V3D_VPMBASE, 0);
++
++	if (vc4->v3d && vc4->v3d->is_bcm7429) {
++		if (V3D_READ(V3D_IDENT2) & BIT(21))
++			V3D_WRITE(V3D_BCM7429_MISC_CTL, 0);
++		V3D_WRITE(V3D_DBCFG, 1);
++		V3D_WRITE(V3D_SRQCS, 0x10180);
++		V3D_WRITE(V3D_SQRSV0, 0);
++		V3D_WRITE(V3D_SQRSV1, 0);
++		V3D_WRITE(V3D_CT0CS, V3D_CTRSTA);
++		V3D_WRITE(V3D_CT1CS, V3D_CTRSTA);
++		V3D_WRITE(V3D_BFC, 1);
++		V3D_WRITE(V3D_RFC, 1);
++	}
++}
++
++void vc4_v3d_bcm7429_reset(struct vc4_dev *vc4)
++{
++	if (!vc4->v3d || !vc4->v3d->is_bcm7429)
++		return;
++
++	bcm7429_v3d_hw_enable(vc4->v3d);
++	vc4_v3d_init_hw(&vc4->base);
+ }
+ 
+ static int bin_slot_try_alloc(struct vc4_dev *vc4)
+@@ -443,6 +576,20 @@
+ 	vc4->v3d = v3d;
+ 	v3d->vc4 = vc4;
+ 
++	if (of_device_is_compatible(dev->of_node, "brcm,bcm7429-v3d")) {
++		v3d->is_bcm7429 = true;
++		v3d->clk_mmio = devm_ioremap(dev, BCM7429_CLKGEN_PHYS_BASE,
++					     BCM7429_CLKGEN_SPAN);
++		v3d->gfx_l2_mmio = devm_ioremap(dev, BCM7429_GFX_L2_PHYS_BASE,
++						BCM7429_GFX_L2_SPAN);
++		v3d->gfx_rgr_mmio = devm_ioremap(dev, BCM7429_GFX_RGR_PHYS_BASE,
++						 BCM7429_GFX_RGR_SPAN);
++		if (!v3d->clk_mmio || !v3d->gfx_l2_mmio || !v3d->gfx_rgr_mmio)
++			return -ENOMEM;
++
++		bcm7429_v3d_hw_enable(v3d);
++	}
++
+ 	v3d->clk = devm_clk_get_optional(dev, NULL);
+ 	if (IS_ERR(v3d->clk))
+ 		return dev_err_probe(dev, PTR_ERR(v3d->clk), "Failed to get V3D clock\n");
+@@ -460,11 +607,32 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (V3D_READ(V3D_IDENT0) != V3D_EXPECTED_IDENT0) {
+-		drm_err(drm, "V3D_IDENT0 read 0x%08x instead of 0x%08x\n",
+-			V3D_READ(V3D_IDENT0), V3D_EXPECTED_IDENT0);
+-		ret = -EINVAL;
+-		goto err_put_runtime_pm;
++	{
++		u32 ident0 = V3D_READ(V3D_IDENT0);
++		bool ok = (ident0 == V3D_EXPECTED_IDENT0) ||
++			  (v3d->is_bcm7429 && ident0 == V3D_EXPECTED_IDENT0_BCM7429);
++
++		if (!ok) {
++			drm_err(drm, "V3D_IDENT0 read 0x%08x instead of 0x%08x\n",
++				ident0, V3D_EXPECTED_IDENT0);
++			ret = -EINVAL;
++			goto err_put_runtime_pm;
++		}
++	}
++
++	if (v3d->is_bcm7429) {
++		u32 ident1 = V3D_READ(V3D_IDENT1);
++		u32 ident2 = V3D_READ(V3D_IDENT2);
++		u32 nslc = VC4_GET_FIELD(ident1, V3D_IDENT1_NSLC);
++		u32 tups = VC4_GET_FIELD(ident1, V3D_IDENT1_TUPS);
++		u32 qups = VC4_GET_FIELD(ident1, V3D_IDENT1_QUPS);
++
++		drm_info(drm,
++			 "BCM7429 V3D rev=%u slices=%u TMUs=%u QPUs=%u VPM=%uKB (IDENT1=0x%08x IDENT2=0x%08x)\n",
++			 VC4_GET_FIELD(ident1, V3D_IDENT1_REV),
++			 nslc, nslc * tups, nslc * qups,
++			 VC4_GET_FIELD(ident1, V3D_IDENT1_VPM_SIZE),
++			 ident1, ident2);
+ 	}
+ 
+ 	/* Reset the binner overflow address/size at setup, to be sure
+@@ -537,6 +705,7 @@
+ 
+ const struct of_device_id vc4_v3d_dt_match[] = {
+ 	{ .compatible = "brcm,bcm2835-v3d" },
++	{ .compatible = "brcm,bcm7429-v3d" },
+ 	{ .compatible = "brcm,cygnus-v3d" },
+ 	{ .compatible = "brcm,vc4-v3d" },
+ 	{}
+--- a/drivers/gpu/drm/vc4/vc4_validate.c
++++ b/drivers/gpu/drm/vc4/vc4_validate.c
+@@ -43,6 +43,7 @@
+  * to use) happens.
+  */
+ 
++#include <linux/unaligned.h>
+ #include "uapi/drm/vc4_drm.h"
+ #include "vc4_drv.h"
+ #include "vc4_packet.h"
+@@ -264,9 +265,9 @@
+ validate_indexed_prim_list(VALIDATE_ARGS)
+ {
+ 	struct drm_gem_dma_object *ib;
+-	uint32_t length = *(uint32_t *)(untrusted + 1);
+-	uint32_t offset = *(uint32_t *)(untrusted + 5);
+-	uint32_t max_index = *(uint32_t *)(untrusted + 9);
++	uint32_t length = get_unaligned_le32(untrusted + 1);
++	uint32_t offset = get_unaligned_le32(untrusted + 5);
++	uint32_t max_index = get_unaligned_le32(untrusted + 9);
+ 	uint32_t index_size = (*(uint8_t *)(untrusted + 0) >> 4) ? 2 : 1;
+ 	struct vc4_shader_state *shader_state;
+ 
+@@ -291,7 +292,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	*(uint32_t *)(validated + 5) = ib->dma_addr + offset;
++	put_unaligned_le32(ib->dma_addr + offset, validated + 5);
+ 
+ 	return 0;
+ }
+@@ -299,8 +300,8 @@
+ static int
+ validate_gl_array_primitive(VALIDATE_ARGS)
+ {
+-	uint32_t length = *(uint32_t *)(untrusted + 1);
+-	uint32_t base_index = *(uint32_t *)(untrusted + 5);
++	uint32_t length = get_unaligned_le32(untrusted + 1);
++	uint32_t base_index = get_unaligned_le32(untrusted + 5);
+ 	uint32_t max_index;
+ 	struct vc4_shader_state *shader_state;
+ 
+@@ -333,7 +334,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	exec->shader_state[i].addr = *(uint32_t *)untrusted;
++	exec->shader_state[i].addr = get_unaligned_le32(untrusted);
+ 	exec->shader_state[i].max_index = 0;
+ 
+ 	if (exec->shader_state[i].addr & ~0xf) {
+@@ -341,8 +342,8 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	*(uint32_t *)validated = (exec->shader_rec_p +
+-				  exec->shader_state[i].addr);
++	put_unaligned_le32(exec->shader_rec_p + exec->shader_state[i].addr,
++			   validated);
+ 
+ 	exec->shader_rec_p +=
+ 		roundup(gl_shader_rec_size(exec->shader_state[i].addr), 16);
+@@ -434,12 +435,12 @@
+ 			       VC4_BIN_CONFIG_ALLOC_BLOCK_SIZE));
+ 
+ 	/* tile alloc address. */
+-	*(uint32_t *)(validated + 0) = exec->tile_alloc_offset;
++	put_unaligned_le32(exec->tile_alloc_offset, validated + 0);
+ 	/* tile alloc size. */
+-	*(uint32_t *)(validated + 4) = (bin_addr + vc4->bin_alloc_size -
+-					exec->tile_alloc_offset);
++	put_unaligned_le32(bin_addr + vc4->bin_alloc_size -
++			   exec->tile_alloc_offset, validated + 4);
+ 	/* tile state address. */
+-	*(uint32_t *)(validated + 8) = bin_addr;
++	put_unaligned_le32(bin_addr, validated + 8);
+ 
+ 	return 0;
+ }
+@@ -590,13 +591,13 @@
+ 	  uint32_t texture_handle_index, bool is_cs)
+ {
+ 	struct drm_gem_dma_object *tex;
+-	uint32_t p0 = *(uint32_t *)(uniform_data_u + sample->p_offset[0]);
+-	uint32_t p1 = *(uint32_t *)(uniform_data_u + sample->p_offset[1]);
++	uint32_t p0 = get_unaligned_le32(uniform_data_u + sample->p_offset[0]);
++	uint32_t p1 = get_unaligned_le32(uniform_data_u + sample->p_offset[1]);
+ 	uint32_t p2 = (sample->p_offset[2] != ~0 ?
+-		       *(uint32_t *)(uniform_data_u + sample->p_offset[2]) : 0);
++		       get_unaligned_le32(uniform_data_u + sample->p_offset[2]) : 0);
+ 	uint32_t p3 = (sample->p_offset[3] != ~0 ?
+-		       *(uint32_t *)(uniform_data_u + sample->p_offset[3]) : 0);
+-	uint32_t *validated_p0 = exec->uniforms_v + sample->p_offset[0];
++		       get_unaligned_le32(uniform_data_u + sample->p_offset[3]) : 0);
++	void *validated_p0 = exec->uniforms_v + sample->p_offset[0];
+ 	uint32_t offset = p0 & VC4_TEX_P0_OFFSET_MASK;
+ 	uint32_t miplevels = VC4_GET_FIELD(p0, VC4_TEX_P0_MIPLVLS);
+ 	uint32_t width = VC4_GET_FIELD(p1, VC4_TEX_P1_WIDTH);
+@@ -622,7 +623,7 @@
+ 				  "outside of UBO\n");
+ 			goto fail;
+ 		}
+-		*validated_p0 = tex->dma_addr + p0;
++		put_unaligned_le32(tex->dma_addr + p0, validated_p0);
+ 		return true;
+ 	}
+ 
+@@ -750,7 +751,7 @@
+ 		offset -= level_size;
+ 	}
+ 
+-	*validated_p0 = tex->dma_addr + p0;
++	put_unaligned_le32(tex->dma_addr + p0, validated_p0);
+ 
+ 	return true;
+  fail:
+@@ -832,7 +833,7 @@
+ 			return -EINVAL;
+ 	}
+ 
+-	if (((*(uint16_t *)pkt_u & VC4_SHADER_FLAG_FS_SINGLE_THREAD) == 0) !=
++	if (((get_unaligned_le16(pkt_u) & VC4_SHADER_FLAG_FS_SINGLE_THREAD) == 0) !=
+ 	    to_vc4_bo(&bo[0]->base)->validated_shader->is_threaded) {
+ 		DRM_DEBUG("Thread mode of CL and FS do not match\n");
+ 		return -EINVAL;
+@@ -848,13 +849,14 @@
+ 		struct vc4_validated_shader_info *validated_shader =
+ 			to_vc4_bo(&bo[i]->base)->validated_shader;
+ 		uint32_t o = shader_reloc_offsets[i];
+-		uint32_t src_offset = *(uint32_t *)(pkt_u + o);
++		uint32_t src_offset = get_unaligned_le32(pkt_u + o);
+ 		uint32_t *texture_handles_u;
+ 		void *uniform_data_u;
+ 		uint32_t tex, uni;
+ 
+-		*(uint32_t *)(pkt_v + o) = bo[i]->dma_addr + src_offset +
+-					   to_vc4_bo(&bo[i]->base)->shader_offset;
++		put_unaligned_le32(bo[i]->dma_addr + src_offset +
++				   to_vc4_bo(&bo[i]->base)->shader_offset,
++				   pkt_v + o);
+ 
+ 		if (src_offset != 0) {
+ 			DRM_DEBUG("Shaders must be at offset 0 of "
+@@ -881,7 +883,7 @@
+ 			if (!reloc_tex(exec,
+ 				       uniform_data_u,
+ 				       &validated_shader->texture_samples[tex],
+-				       texture_handles_u[tex],
++				       get_unaligned_le32(&texture_handles_u[tex]),
+ 				       i == 2)) {
+ 				return -EINVAL;
+ 			}
+@@ -894,11 +896,12 @@
+ 		for (uni = 0;
+ 		     uni < validated_shader->num_uniform_addr_offsets;
+ 		     uni++) {
+-			uint32_t o = validated_shader->uniform_addr_offsets[uni];
+-			((uint32_t *)exec->uniforms_v)[o] = exec->uniforms_p;
++			uint32_t uo = validated_shader->uniform_addr_offsets[uni];
++			put_unaligned_le32(exec->uniforms_p,
++					   (uint32_t *)exec->uniforms_v + uo);
+ 		}
+ 
+-		*(uint32_t *)(pkt_v + o + 4) = exec->uniforms_p;
++		put_unaligned_le32(exec->uniforms_p, pkt_v + o + 4);
+ 
+ 		exec->uniforms_u += validated_shader->uniforms_src_size;
+ 		exec->uniforms_v += validated_shader->uniforms_size;
+@@ -909,13 +912,13 @@
+ 		struct drm_gem_dma_object *vbo =
+ 			bo[ARRAY_SIZE(shader_reloc_offsets) + i];
+ 		uint32_t o = 36 + i * 8;
+-		uint32_t offset = *(uint32_t *)(pkt_u + o + 0);
++		uint32_t offset = get_unaligned_le32(pkt_u + o + 0);
+ 		uint32_t attr_size = *(uint8_t *)(pkt_u + o + 4) + 1;
+ 		uint32_t stride = *(uint8_t *)(pkt_u + o + 5);
+ 		uint32_t max_index;
+ 
+ 		if (state->addr & 0x8)
+-			stride |= (*(uint32_t *)(pkt_u + 100 + i * 4)) & ~0xff;
++			stride |= get_unaligned_le32(pkt_u + 100 + i * 4) & ~0xff;
+ 
+ 		if (vbo->base.size < offset ||
+ 		    vbo->base.size - offset < attr_size) {
+@@ -935,7 +938,7 @@
+ 			}
+ 		}
+ 
+-		*(uint32_t *)(pkt_v + o) = vbo->dma_addr + offset;
++		put_unaligned_le32(vbo->dma_addr + offset, pkt_v + o);
+ 	}
+ 
+ 	return 0;

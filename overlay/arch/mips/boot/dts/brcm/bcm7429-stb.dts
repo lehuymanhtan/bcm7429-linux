@@ -137,6 +137,14 @@
 	status = "okay";
 };
 
+&v3d {
+	status = "okay";
+};
+
+&vc4 {
+	status = "okay";
+};
+
 &avd0 {
 	memory-region = <&avd_mem>;
 	status = "okay";

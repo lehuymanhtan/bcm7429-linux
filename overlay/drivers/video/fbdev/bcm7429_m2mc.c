@@ -31,7 +31,12 @@
 #define CLKGEN_GFX_M2MC_CLKS		0x0340U
 #define CLKGEN_GFX_M2MC_SRAM		0x0358U
 
-/* M2MC + GFX_L2 + GFX_RGR offsets relative to 0x10460000 */
+#define BCM7429_GFX_L2_PHYS_BASE	0x10463000U
+#define BCM7429_GFX_L2_SPAN		0x00000100U
+#define BCM7429_GFX_RGR_PHYS_BASE	0x10464000U
+#define BCM7429_GFX_RGR_SPAN		0x00000100U
+
+/* M2MC offsets relative to 0x10460000 */
 #define M2MC_REVISION			0x0000U
 #define M2MC_LIST_CTRL			0x000cU
 #define M2MC_LIST_STATUS		0x0010U
@@ -39,12 +44,17 @@
 #define M2MC_LIST_CURR_PKT		0x0018U
 #define M2MC_BLIT_STATUS		0x001cU
 #define M2MC_SW_RESET_WAIT		0x02b8U
-#define M2MC_GFX_L2_STATUS		0x3000U
-#define M2MC_GFX_L2_CLEAR		0x3008U
-#define M2MC_GFX_L2_MASK_SET		0x3010U
-#define M2MC_GFX_L2_MASK_CLEAR		0x3014U
-#define M2MC_GFX_L2_M2MC_BIT		BIT(0)
-#define M2MC_GFX_RGR_SW_RESET_0		0x4008U
+
+/* GFX_L2 offsets relative to 0x10463000 */
+#define GFX_L2_STATUS			0x0000U
+#define GFX_L2_CLEAR			0x0008U
+#define GFX_L2_MASK_SET			0x0010U
+#define GFX_L2_MASK_CLEAR		0x0014U
+#define GFX_L2_M2MC_BIT			BIT(0)
+
+/* GFX_RGR offsets relative to 0x10464000 (bit 0 = V3D, bit 1 = M2MC) */
+#define GFX_RGR_SW_RESET_0		0x0008U
+#define GFX_RGR_SW_RESET_M2MC		BIT(1)
 
 /* 64 KB coherent DMA pool: 64 x 512 B packet slots + 4 KB dummy CLUT/scratch */
 #define M2MC_DMA_POOL_SIZE		(64U * 1024U)
@@ -53,6 +63,8 @@
 struct bcm7429_m2mc_dev {
 	struct device *dev;
 	void __iomem *mmio;
+	void __iomem *l2_mmio;
+	void __iomem *rgr_mmio;
 	void __iomem *clk_mmio;
 	int irq;
 
@@ -78,21 +90,42 @@ static inline void m2mc_wr(struct bcm7429_m2mc_dev *m2mc, u32 off, u32 val)
 	wmb();
 }
 
+static inline u32 gfx_l2_rd(struct bcm7429_m2mc_dev *m2mc, u32 off)
+{
+	return __raw_readl(m2mc->l2_mmio + off);
+}
+
+static inline void gfx_l2_wr(struct bcm7429_m2mc_dev *m2mc, u32 off, u32 val)
+{
+	__raw_writel(val, m2mc->l2_mmio + off);
+	wmb();
+}
+
+static void m2mc_rgr_reset_pulse(struct bcm7429_m2mc_dev *m2mc)
+{
+	u32 v = __raw_readl(m2mc->rgr_mmio + GFX_RGR_SW_RESET_0);
+
+	__raw_writel(v | GFX_RGR_SW_RESET_M2MC,
+		     m2mc->rgr_mmio + GFX_RGR_SW_RESET_0);
+	wmb();
+	__raw_writel(v & ~GFX_RGR_SW_RESET_M2MC,
+		     m2mc->rgr_mmio + GFX_RGR_SW_RESET_0);
+	wmb();
+}
+
 static void m2mc_hw_reset(struct bcm7429_m2mc_dev *m2mc)
 {
 	int i;
 
-	m2mc_wr(m2mc, M2MC_GFX_RGR_SW_RESET_0, 2U);
-	m2mc_wr(m2mc, M2MC_GFX_RGR_SW_RESET_0, 0U);
+	m2mc_rgr_reset_pulse(m2mc);
 	m2mc_wr(m2mc, M2MC_SW_RESET_WAIT, 1U);
 	for (i = 0; i < 10000; i++) {
 		if (m2mc_rd(m2mc, M2MC_BLIT_STATUS) == 0U)
 			break;
 		udelay(1);
 	}
-	m2mc_wr(m2mc, M2MC_GFX_RGR_SW_RESET_0, 2U);
-	m2mc_wr(m2mc, M2MC_GFX_RGR_SW_RESET_0, 0U);
-	m2mc_wr(m2mc, M2MC_GFX_L2_CLEAR, M2MC_GFX_L2_M2MC_BIT);
+	m2mc_rgr_reset_pulse(m2mc);
+	gfx_l2_wr(m2mc, GFX_L2_CLEAR, GFX_L2_M2MC_BIT);
 }
 
 static irqreturn_t bcm7429_m2mc_isr(int irq, void *priv)
@@ -100,14 +133,14 @@ static irqreturn_t bcm7429_m2mc_isr(int irq, void *priv)
 	struct bcm7429_m2mc_dev *m2mc = priv;
 	u32 stat;
 
-	if (!m2mc->mmio)
+	if (!m2mc->mmio || !m2mc->l2_mmio)
 		return IRQ_NONE;
 
-	stat = m2mc_rd(m2mc, M2MC_GFX_L2_STATUS);
-	if (!(stat & M2MC_GFX_L2_M2MC_BIT))
+	stat = gfx_l2_rd(m2mc, GFX_L2_STATUS);
+	if (!(stat & GFX_L2_M2MC_BIT))
 		return IRQ_NONE;
 
-	m2mc_wr(m2mc, M2MC_GFX_L2_CLEAR, M2MC_GFX_L2_M2MC_BIT);
+	gfx_l2_wr(m2mc, GFX_L2_CLEAR, GFX_L2_M2MC_BIT);
 	if (m2mc_rd(m2mc, M2MC_LIST_STATUS) & 2U)
 		complete(&m2mc->done);
 
@@ -215,7 +248,7 @@ int bcm7429_m2mc_submit_packets(const struct bcm7429_m2mc_state *pkts,
 	}
 
 	wmb();
-	m2mc_wr(m2mc, M2MC_GFX_L2_CLEAR, M2MC_GFX_L2_M2MC_BIT);
+	gfx_l2_wr(m2mc, GFX_L2_CLEAR, GFX_L2_M2MC_BIT);
 	reinit_completion(&m2mc->done);
 
 	/* Stop previous list so LIST_STATUS resets before latching FIRST_PKT */
@@ -284,6 +317,17 @@ static int bcm7429_m2mc_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(m2mc->mmio),
 				     "failed to map M2MC MMIO\n");
 
+	/* Shared non-exclusive GFX_L2 and GFX_RGR mappings (shared with V3D) */
+	m2mc->l2_mmio = devm_ioremap(dev, BCM7429_GFX_L2_PHYS_BASE,
+				     BCM7429_GFX_L2_SPAN);
+	if (!m2mc->l2_mmio)
+		return dev_err_probe(dev, -ENOMEM, "failed to map GFX_L2 MMIO\n");
+
+	m2mc->rgr_mmio = devm_ioremap(dev, BCM7429_GFX_RGR_PHYS_BASE,
+				      BCM7429_GFX_RGR_SPAN);
+	if (!m2mc->rgr_mmio)
+		return dev_err_probe(dev, -ENOMEM, "failed to map GFX_RGR MMIO\n");
+
 	/* Non-exclusive CLKGEN mapping to ungate GFX/M2MC clocks & SRAM */
 	m2mc->clk_mmio = devm_ioremap(dev, BCM7429_CLKGEN_PHYS_BASE,
 				      BCM7429_CLKGEN_SPAN);
@@ -328,8 +372,7 @@ static int bcm7429_m2mc_probe(struct platform_device *pdev)
 				 m2mc->irq, ret);
 			m2mc->irq = 0;
 		} else {
-			m2mc_wr(m2mc, M2MC_GFX_L2_MASK_CLEAR,
-				M2MC_GFX_L2_M2MC_BIT);
+			gfx_l2_wr(m2mc, GFX_L2_MASK_CLEAR, GFX_L2_M2MC_BIT);
 		}
 	}
 
@@ -351,7 +394,7 @@ static void bcm7429_m2mc_remove(struct platform_device *pdev)
 		mutex_lock(&m2mc->hw_lock);
 		WRITE_ONCE(m2mc->ready, false);
 		if (m2mc->irq > 0)
-			m2mc_wr(m2mc, M2MC_GFX_L2_MASK_SET, M2MC_GFX_L2_M2MC_BIT);
+			gfx_l2_wr(m2mc, GFX_L2_MASK_SET, GFX_L2_M2MC_BIT);
 		WRITE_ONCE(g_m2mc, NULL);
 		mutex_unlock(&m2mc->hw_lock);
 	}

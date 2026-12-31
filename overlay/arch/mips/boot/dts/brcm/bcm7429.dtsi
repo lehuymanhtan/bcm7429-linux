@@ -294,9 +294,22 @@
 
 		m2mc: graphics-2d@460000 {
 			compatible = "brcm,bcm7429-m2mc";
-			reg = <0x460000 0x5000>;
+			reg = <0x460000 0x1000>;
 			interrupt-parent = <&periph_intc>;
 			interrupts = <19>;
+			status = "disabled";
+		};
+
+		v3d: gpu@461000 {
+			compatible = "brcm,bcm7429-v3d";
+			reg = <0x461000 0x1000>;
+			interrupt-parent = <&periph_intc>;
+			interrupts = <19>;
+			status = "disabled";
+		};
+
+		vc4: vc4-gpu {
+			compatible = "brcm,bcm7429-vc4";
 			status = "disabled";
 		};
 
